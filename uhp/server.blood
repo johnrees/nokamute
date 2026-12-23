@@ -1,0 +1,366 @@
+/// Answers UHP commands, one line at a time. The caller does the reading and writing.
+namespace uhp
+
+/// What `info` calls this engine.
+pub const NAME: str = "nokamute"
+pub const VERSION: str = "2.0.0"
+
+/// Which build the server speaks for. They offer different options.
+@derive(Copy)
+pub enum Build {
+    /// `cores` is what `NumThreads` allows.
+    Native { cores: u64 }
+    Wasm
+}
+
+pub struct Server {
+    priv engine: search.Engine
+    priv build: Build
+    priv game: Option<hive.Game>
+    /// Whether nothing has changed the game since the last `bestmove`, so `pv` still applies.
+    priv pv_current: bool
+}
+
+/// A server for the WebAssembly build, which has no thread options.
+pub fn Server.new(move engine: search.Engine) -> Server { Server.with_build(move engine, .Wasm) }
+
+pub fn Server.with_build(move engine: search.Engine, build: Build) -> Server {
+    Server { engine: move engine, build, game: .None, pv_current: false }
+}
+
+pub fn Server.game(s: Server) -> Option<view hive.Game> {
+    if s.game is .Some(g) { .Some(g) } else { .None }
+}
+
+pub fn Server.engine(s: Server) -> view search.Engine { s.engine }
+
+/// Runs one command and appends its reply to `out`, without the closing `ok`. True means `exit`.
+pub fn Server.command(mut s: Server, line: str, mut out: std.bytes.Bytes) -> bool needs { search.Runner } {
+    let text = line.trim()
+    let space = text.find(" ") ?? text.len()
+    let command = text[0..space].clone()
+    let args = text[std.num.min(space + 1, text.len())..text.len()].clone()
+    if command == "exit" { return true }
+    s.run(command, args, mut out) catch { refusal => refusal.push(mut out) }
+    false
+}
+
+/// Why a command was turned down.
+priv enum Refusal {
+    Notation(hive.NotationError)
+    InvalidOption(str)
+    GameNotStarted
+    UnrecognizedCommand(str)
+    EngineError(str)
+    TooManyUndos
+}
+
+priv fn Refusal.push(r: Refusal, mut out: std.bytes.Bytes) {
+    match r {
+        .Notation(e) => match e {
+            .Move(text) => {
+                out.push_str("invalidmove ")
+                out.push_str(text)
+            },
+            .IllegalMove => out.push_str("invalidmove That is not a valid move"),
+            .GameType(text) => push_error("InvalidGameType", text, mut out),
+            .GameString(text) => push_error("InvalidGameString", text, mut out),
+        },
+        .InvalidOption(text) => push_error("InvalidOption", text, mut out),
+        .UnrecognizedCommand(text) => push_error("UnrecognizedCommand", text, mut out),
+        .EngineError(text) => push_error("EngineError", text, mut out),
+        .GameNotStarted => out.push_str("err GameNotStarted"),
+        .TooManyUndos => out.push_str("err TooManyUndos"),
+    }
+    out.push_byte('\n')
+}
+
+/// `err Name("text")`, with `text` escaped.
+priv fn push_error(name: str, text: str, mut out: std.bytes.Bytes) {
+    out.push_str("err ")
+    out.push_str(name)
+    out.push_str("(\"")
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        match b {
+            '"' | '\\' => {
+                out.push_byte('\\')
+                out.push_byte(b)
+            },
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            0 => out.push_str("\\0"),
+            _ if b < 32 || b == 127 => {
+                out.push_str("\\u{")
+                if b >= 16 { out.push_byte("0123456789abcdef".byte((b >> 4).to_u64())) }
+                out.push_byte("0123456789abcdef".byte((b & 15).to_u64()))
+                out.push_byte('}')
+            },
+            _ => out.push_byte(b),
+        }
+    }
+    out.push_str("\")")
+}
+
+priv fn Server.run(
+    mut s: Server, command: str, args: str, mut out: std.bytes.Bytes,
+) needs { search.Runner } fails { Refusal } {
+    match command {
+        "info" => out.push_str("id $NAME $VERSION\nMosquito;Ladybug;Pillbug\n"),
+        "newgame" => s.new_game(args, mut out)?,
+        "validmoves" => {
+            s.current()?.push_valid_moves(mut out)
+            out.push_byte('\n')
+        },
+        "play" => s.play(args, mut out)?,
+        "pass" => s.play("pass", mut out)?,
+        "bestmove" => s.best_move(args, mut out)?,
+        "pv" => s.push_pv(mut out)?,
+        "undo" => s.undo(args, mut out)?,
+        "options" => s.options(args, mut out)?,
+        _ => fail Refusal.UnrecognizedCommand(command.clone()),
+    }
+}
+
+priv fn Server.current(s: Server) -> view hive.Game fails { Refusal } {
+    let .Some(g) = s.game else { fail Refusal.GameNotStarted }
+    g
+}
+
+/// Makes `g` the game and replies with its game string.
+priv fn Server.set_game(mut s: Server, move g: hive.Game, mut out: std.bytes.Bytes) {
+    g.push_game_string(mut out)
+    out.push_byte('\n')
+    s.game = .Some(move g)
+}
+
+priv fn Server.new_game(mut s: Server, args: str, mut out: std.bytes.Bytes) fails { Refusal } {
+    s.pv_current = false
+    let g = hive.Game.from_game_string(if args.is_empty() { "Base" } else { args }) catch {
+        e => fail Refusal.Notation(e),
+    }
+    s.set_game(move g, mut out)
+}
+
+priv fn Server.play(mut s: Server, move_string: str, mut out: std.bytes.Bytes) fails { Refusal } {
+    s.pv_current = false
+    let g = s.current()?.to_owned()
+    g.play_move(move_string) catch { e => fail Refusal.Notation(e) }
+    s.set_game(move g, mut out)
+}
+
+priv fn Server.undo(mut s: Server, args: str, mut out: std.bytes.Bytes) fails { Refusal } {
+    s.pv_current = false
+    let g = s.current()?.to_owned()
+    let count: u64 = 1
+    if !args.is_empty() {
+        let .Some(n) = parse_number(args, std.u64.MAX) else { fail Refusal.UnrecognizedCommand(args.clone()) }
+        count = n
+    }
+    if count > g.ply() { fail Refusal.TooManyUndos }
+    for _ in 0..count { let _ = g.undo() ?? .Pass }
+    s.set_game(move g, mut out)
+}
+
+priv fn Server.best_move(
+    mut s: Server, args: str, mut out: std.bytes.Bytes,
+) needs { search.Runner } fails { Refusal } {
+    let .Some(g) = s.game else { fail Refusal.GameNotStarted }
+    if g.outcome() is .Some(_) { fail Refusal.EngineError("the game is already over") }
+    let limit = parse_limit(args)?
+    let turn = search.Runner.best_turn(mut s.engine, g, limit) ?? .Pass
+    s.pv_current = true
+    g.push_move_string(turn, mut out)
+    out.push_byte('\n')
+}
+
+priv fn Server.push_pv(s: Server, mut out: std.bytes.Bytes) fails { Refusal } {
+    let board = s.current()?.to_owned()
+    if !s.pv_current { fail Refusal.EngineError("game changed since last engine move") }
+    for turn in s.engine.principal_variation() {
+        board.push_move_string(turn, mut out)
+        out.push_byte('\n')
+        board.apply(turn)
+    }
+}
+
+/// The arguments of `bestmove`.
+priv fn parse_limit(args: str) -> search.Limit fails { Refusal } {
+    let words = args.split(" ")
+    if words.len() == 3 || words.len() == 2 {
+        if words[0] == "depthorseconds" {
+            let depth = parse_depth(words[1], args)?
+            if words.len() == 3 && parse_seconds(words[2]) is .Some(time) { return .DepthOrTime { depth, time } }
+        } else if words.len() == 2 {
+            if words[0] == "depth" { return .Depth(parse_depth(words[1], args)?) }
+            if words[0] == "time" && parse_hhmmss(words[1]) is .Some(time) { return .Time(time) }
+            if words[0] == "seconds" && parse_seconds(words[1]) is .Some(time) { return .Time(time) }
+        }
+    }
+    fail Refusal.UnrecognizedCommand(args.clone())
+}
+
+priv fn parse_depth(text: str, args: str) -> u8 fails { Refusal } {
+    let .Some(depth) = parse_number(text, 255) else { fail Refusal.UnrecognizedCommand(args.clone()) }
+    if depth == 0 { fail Refusal.EngineError("depth must be positive") }
+    depth.to_u8()
+}
+
+/// An optional `+` and then digits, at most `max`.
+priv fn parse_number(text: str, max: u64) -> Option<u64> {
+    let n = std.text.parse_u64(text) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if n <= max { .Some(n) } else { .None }
+}
+
+/// `hh:mm:ss`
+priv fn parse_hhmmss(text: str) -> Option<std.time.Duration> {
+    let parts = text.split(":")
+    if parts.len() != 3 { return .None }
+    let secs: u64 = 0
+    for part in parts {
+        let .Some(n) = parse_number(part, std.u64.MAX) else { return .None }
+        secs = secs.saturating_mul(60).saturating_add(n)
+    }
+    .Some(duration(secs, 0))
+}
+
+/// `nnn[.nnn]` seconds, to the nanosecond.
+priv fn parse_seconds(text: str) -> Option<std.time.Duration> {
+    let dot = text.find(".") ?? text.len()
+    let .Some(secs) = parse_number(text[0..dot], std.u64.MAX) else { return .None }
+    let nanos: u64 = 0
+    if dot < text.len() {
+        let fraction: view str = text[dot + 1..text.len()]
+        if fraction.len() > 9 { return .None }
+        let .Some(n) = parse_number(fraction, std.u64.MAX) else { return .None }
+        nanos = n
+        for _ in fraction.len()..9 { nanos *= 10 }
+    }
+    .Some(duration(secs, nanos))
+}
+
+priv fn duration(secs: u64, nanos: u64) -> std.time.Duration {
+    std.time.nanos(secs.saturating_mul(1000000000).saturating_add(nanos))
+}
+
+@derive(Copy)
+priv enum Setting { Aggression, BackgroundPondering, NumThreads, RandomOpening, TableSizeMiB, Verbose }
+
+/// In the order `options` lists them.
+priv const SETTINGS: [Setting; 6] = [
+    .Aggression, .BackgroundPondering, .NumThreads, .RandomOpening, .TableSizeMiB, .Verbose,
+]
+
+priv fn Setting.name(s: Setting) -> str {
+    match s {
+        .Aggression => "Aggression",
+        .BackgroundPondering => "BackgroundPondering",
+        .NumThreads => "NumThreads",
+        .RandomOpening => "RandomOpening",
+        .TableSizeMiB => "TableSizeMiB",
+        .Verbose => "Verbose",
+    }
+}
+
+priv fn Build.offers(b: Build, s: Setting) -> bool {
+    match s {
+        .BackgroundPondering | .NumThreads => b is .Native { .. },
+        .Aggression | .RandomOpening | .TableSizeMiB | .Verbose => true,
+    }
+}
+
+priv fn Build.cores(b: Build) -> u64 { match b { .Native { cores } => cores, .Wasm => 1 } }
+
+priv fn Server.options(mut s: Server, args: str, mut out: std.bytes.Bytes) fails { Refusal } {
+    let text = args.trim()
+    if text.is_empty() {
+        for setting in SETTINGS {
+            if s.build.offers(setting) { s.push_option(setting, mut out) }
+        }
+        return
+    }
+    let words = text.split(" ")
+    if words.len() == 2 && words[0] == "get" {
+        s.push_option(s.setting(words[1])?, mut out)
+    } else if words.len() == 3 && words[0] == "set" {
+        let setting = s.setting(words[1])?
+        s.set_option(setting, words[2])?
+        s.push_option(setting, mut out)
+    } else {
+        fail Refusal.UnrecognizedCommand(text.clone())
+    }
+}
+
+priv fn Server.setting(s: Server, name: str) -> Setting fails { Refusal } {
+    for setting in SETTINGS {
+        if setting.name() == name && s.build.offers(setting) { return setting }
+    }
+    fail Refusal.InvalidOption(name.clone())
+}
+
+/// `Name;int;current;default;min;max` or `Name;bool;current;default`.
+priv fn Server.push_option(s: Server, setting: Setting, mut out: std.bytes.Bytes) {
+    let now = s.engine.options()
+    let default = search.Options {}
+    out.push_str(setting.name())
+    match setting {
+        .Aggression => push_int(now.aggression.to_u64(), default.aggression.to_u64(), 5, mut out),
+        .BackgroundPondering => push_bool(now.background_pondering, default.background_pondering, mut out),
+        .NumThreads => {
+            let cores = s.build.cores()
+            push_int(if now.threads == 0 { cores } else { now.threads }, cores, cores, mut out)
+        },
+        .RandomOpening => push_bool(now.random_opening, default.random_opening, mut out),
+        .TableSizeMiB => push_int(now.table_mib, default.table_mib, 256, mut out),
+        .Verbose => push_bool(now.verbose, default.verbose, mut out),
+    }
+    out.push_byte('\n')
+}
+
+priv fn push_int(now: u64, default: u64, max: u64, mut out: std.bytes.Bytes) {
+    out.push_str(";int;")
+    out.push_u64(now)
+    out.push_byte(';')
+    out.push_u64(default)
+    out.push_str(";1;")
+    out.push_u64(max)
+}
+
+priv fn push_bool(now: bool, default: bool, mut out: std.bytes.Bytes) {
+    out.push_str(";bool;")
+    out.push_str(if now { "True" } else { "False" })
+    out.push_str(if default { ";True" } else { ";False" })
+}
+
+/// Changes a setting, which starts the engine afresh.
+priv fn Server.set_option(mut s: Server, setting: Setting, value: str) fails { Refusal } {
+    let options = s.engine.options()
+    match setting {
+        .Aggression => options.aggression = parse_setting(value, 5)?.to_u8(),
+        .BackgroundPondering => {
+            options.background_pondering = parse_bool(value)?
+            // Only an iterative search can ponder.
+            if options.strategy is .Mcts | .Random { fail Refusal.EngineError("Unexpected config") }
+        },
+        .NumThreads => options.threads = parse_setting(value, s.build.cores())?,
+        .RandomOpening => options.random_opening = parse_bool(value)?,
+        .TableSizeMiB => options.table_mib = parse_setting(value, 256)?,
+        .Verbose => options.verbose = parse_bool(value)?,
+    }
+    s.engine.reset(options)
+}
+
+priv fn parse_setting(value: str, max: u64) -> u64 fails { Refusal } {
+    let .Some(n) = parse_number(value, max) else { fail Refusal.InvalidOption(value.clone()) }
+    if n == 0 { fail Refusal.InvalidOption(value.clone()) }
+    n
+}
+
+priv fn parse_bool(value: str) -> bool fails { Refusal } {
+    match value {
+        "True" => true,
+        "False" => false,
+        _ => fail Refusal.InvalidOption(value.clone()),
+    }
+}

@@ -1,0 +1,223 @@
+namespace uhp
+
+priv fn server(build: Build) -> Server {
+    Server.with_build(search.Engine.new(search.Options { table_mib: 1, threads: 1 }), build)
+}
+
+/// The reply to one command, trimmed.
+priv fn reply(mut s: Server, line: str) -> str needs { search.Runner } {
+    let out = std.bytes.Bytes.new()
+    let _ = s.command(line, mut out)
+    (out.to_str() ?? "not UTF-8").trim()
+}
+
+priv fn is_one_of(text: str, moves: str) -> bool { moves.split(";").contains(text) }
+
+test "a game is played, undone and searched" {
+    provide { std.sys.Host, search.Alone } {
+        let s = server(.Wasm)
+        assert reply(mut s, "info") == "id nokamute 2.0.0\nMosquito;Ladybug;Pillbug"
+        assert reply(mut s, "validmoves") == "err GameNotStarted"
+        assert reply(mut s, "newgame") == "Base;NotStarted;White[1]"
+        let opening = reply(mut s, "validmoves")
+        assert opening == "wG1;wS1;wA1;wB1"
+        for limit in ["depth 1", "time 00:00:01", "depthorseconds 1 3600", "depthorseconds 99 0.05"] {
+            assert is_one_of(reply(mut s, "bestmove $limit"), opening)
+        }
+        assert reply(mut s, "play wA1") == "Base;InProgress;Black[1];wA1"
+        assert reply(mut s, "pv") == r#"err EngineError("game changed since last engine move")"#
+        let _ = reply(mut s, "play bB1 -wA1")
+        assert reply(mut s, "play wQ wA1-") == "Base;InProgress;Black[2];wA1;bB1 -wA1;wQ wA1-"
+        assert reply(mut s, "undo") == "Base;InProgress;White[2];wA1;bB1 -wA1"
+        assert reply(mut s, "undo 3") == "err TooManyUndos"
+        assert reply(mut s, "undo 2") == "Base;NotStarted;White[1]"
+
+        // Each line of the principal variation is playable after the ones before it.
+        let _ = reply(mut s, "bestmove depth 3")
+        let line = reply(mut s, "pv").split("\n")
+        assert line.len() >= 1
+        for turn in line {
+            let played = reply(mut s, "play $turn")
+            assert played.starts_with("Base;")
+        }
+        assert s.game().is_some()
+        let out = std.bytes.Bytes.new()
+        assert s.command("exit", mut out) && out.is_empty()
+    }
+}
+
+test "refusals say what was wrong" {
+    provide { std.sys.Host, search.Alone } {
+        let s = server(.Wasm)
+        assert reply(mut s, "play wA1") == "err GameNotStarted"
+        assert reply(mut s, "newgame Base+MX") == r#"err InvalidGameType("Base+MX")"#
+        assert reply(mut s, "newgame Base;InProgress") == r#"err InvalidGameString("Base;InProgress")"#
+        assert reply(mut s, "newgame Base+PLM;InProgress;White[1]") == "Base+MLP;NotStarted;White[1]"
+        assert reply(mut s, "newgame Base") == "Base;NotStarted;White[1]"
+        assert reply(mut s, "play wQ") == "invalidmove That is not a valid move"
+        assert reply(mut s, "play wA1 -") == "invalidmove wA1 -"
+        assert reply(mut s, "pass") == "invalidmove That is not a valid move"
+        assert reply(mut s, "frob \"x\"\t\u{1}") == r#"err UnrecognizedCommand("frob")"#
+        assert reply(mut s, "a\"\\\t\u{1f}é") == r#"err UnrecognizedCommand("a\"\\\t\u{1f}é")"#
+        assert reply(mut s, "") == r#"err UnrecognizedCommand("")"#
+        assert reply(mut s, "undo -1") == r#"err UnrecognizedCommand("-1")"#
+        assert reply(mut s, "bestmove") == r#"err UnrecognizedCommand("")"#
+        assert reply(mut s, "bestmove depth 256") == r#"err UnrecognizedCommand("depth 256")"#
+        assert reply(mut s, "bestmove depth 0") == r#"err EngineError("depth must be positive")"#
+        assert reply(mut s, "bestmove depthorseconds 1 2 3") == r#"err UnrecognizedCommand("depthorseconds 1 2 3")"#
+    }
+}
+
+test "a finished game has no best move" {
+    provide { std.sys.Host, search.Alone } {
+        let s = server(.Wasm)
+        let drawn = r"Base+ML;InProgress;White[10];wB1;bB1 wB1-;wQ /wB1;bQ bB1\;wA1 -wB1;bQ /bB1;wA1 -wQ;bB1 bQ;wA1 /wQ;bB1 wB1;wA1 -bB1;bB1 bQ/;wA1 -wQ;bB1 bQ;wA1 /wQ;bB1 wB1;wA1 -bB1;bB1 bQ/"
+        assert reply(mut s, "newgame $drawn").starts_with("Base+ML;Draw;")
+        assert reply(mut s, "bestmove depth 1") == r#"err EngineError("the game is already over")"#
+    }
+}
+
+test "times are read to the nanosecond" {
+    assert parse_hhmmss("00:00:07") == .Some(std.time.seconds(7))
+    assert parse_hhmmss("01:01:01") == .Some(std.time.seconds(3661))
+    for bad in ["45", "1:23", "01:02:03:04", "five"] { assert parse_hhmmss(bad).is_none() }
+    assert parse_seconds("0.005") == .Some(std.time.millis(5))
+    assert parse_seconds("60") == .Some(std.time.seconds(60))
+    for bad in ["01:23:45", "2e1", "1.", ".5", "1.0000000001"] { assert parse_seconds(bad).is_none() }
+}
+
+test "options are listed, read and set" {
+    provide { std.sys.Host, search.Alone } {
+        let s = server(.Wasm)
+        assert reply(mut s, "options") == "Aggression;int;3;3;1;5\nRandomOpening;bool;False;False\nTableSizeMiB;int;1;100;1;256\nVerbose;bool;False;False"
+        assert reply(mut s, "options set TableSizeMiB 2") == "TableSizeMiB;int;2;100;1;256"
+        assert reply(mut s, "options get TableSizeMiB") == "TableSizeMiB;int;2;100;1;256"
+        assert reply(mut s, "options set Verbose True") == "Verbose;bool;True;False"
+        assert reply(mut s, "options get NumThreads") == r#"err InvalidOption("NumThreads")"#
+        assert reply(mut s, "options set TableSizeMiB 0") == r#"err InvalidOption("0")"#
+        assert reply(mut s, "options set TableSizeMiB 500") == r#"err InvalidOption("500")"#
+        assert reply(mut s, "options set Verbose true") == r#"err InvalidOption("true")"#
+        assert reply(mut s, "options set fakeoption") == r#"err UnrecognizedCommand("set fakeoption")"#
+        assert reply(mut s, "options get fakeoption") == r#"err InvalidOption("fakeoption")"#
+
+        let native = server(.Native { cores: 8 })
+        assert reply(mut native, "options") == "Aggression;int;3;3;1;5\nBackgroundPondering;bool;False;False\nNumThreads;int;1;8;1;8\nRandomOpening;bool;False;False\nTableSizeMiB;int;1;100;1;256\nVerbose;bool;False;False"
+        assert reply(mut native, "options set NumThreads 9") == r#"err InvalidOption("9")"#
+        assert reply(mut native, "options set NumThreads 4") == "NumThreads;int;4;8;1;8"
+        assert reply(mut native, "options set BackgroundPondering True") == "BackgroundPondering;bool;True;False"
+        assert native.engine().options().threads == 4
+    }
+}
+
+/// Plays the first legal turn, so that hostile time limits cost nothing.
+priv layer FirstTurn: search.Runner {
+    fn best_turn(mut _e: search.Engine, g: hive.Game, _limit: search.Limit) -> Option<hive.Turn> {
+        let turns: Vec<hive.Turn> = []
+        g.turns(mut turns)
+        turns.get_cloned(0)
+    }
+}
+
+priv const COMMANDS: [str; 16] = [
+    "info", "newgame Base+MLP", "newgame Base;InProgress;Black[1];wS1", "validmoves", "play wS1", "play bG1 wS1-",
+    "play wQ -wS1", "pass", "bestmove depth 1", "bestmove time 00:00:01", "bestmove depthorseconds 2 1.5", "pv",
+    "undo 1", "options get Aggression", "options set TableSizeMiB 2", "exit",
+]
+
+/// A real command with a piece cut out, repeated or replaced, or bytes that were never a command.
+priv fn draw_line(mut t: std.Tape) -> str {
+    if t.pick(8) == 0 { return std.text.from_utf8_lossy(t.bytes(40).view_of()) }
+    let line: str = COMMANDS[t.pick(16)].clone()
+    for _ in 0..t.pick(3) {
+        let at = line.floor_char_boundary(t.pick(line.len() + 1))
+        let head = line[0..at].clone()
+        let tail = line[at..line.len()].clone()
+        line = match t.pick(4) {
+            0 => head,
+            1 => tail,
+            2 => "$head${t.utf8(4)}$tail",
+            _ => "$head${std.text.repeat(tail, if t.pick(20) == 0 { 2000 } else { 2 })}",
+        }
+    }
+    line
+}
+
+test "no command line breaks the server" {
+    provide { FirstTurn } {
+        verify.property(.{ name: "hostile commands", seed: 1, trials: 300 }) { mut t =>
+            let s = server(.Native { cores: 2 })
+            let out = std.bytes.Bytes.new()
+            for _ in 0..t.pick(30) {
+                let _ = s.command(draw_line(mut t), mut out)
+            }
+            reply(mut s, "newgame") == "Base;NotStarted;White[1]" && reply(mut s, "validmoves") == "wG1;wS1;wA1;wB1"
+                && reply(mut s, "play wS1") == "Base;InProgress;Black[1];wS1"
+        }
+    }
+}
+
+/// The turns behind some move strings, in order. `.None` if one doesn't read, or names a bug to move by
+/// a name other than the engine's, such as that of a bug it covers.
+priv fn turns_named(g: hive.Game, moves: str) -> Option<Vec<u64>> {
+    let codes: Vec<u64> = []
+    for text in moves.split(";") {
+        if text.is_empty() { continue }
+        let turn = (try g.parse_move(text)).ok()
+        let .Some(turn) = turn else { return .None }
+        if turn is .Move { .. } {
+            if text.split(" ")[0] != g.move_string(turn).split(" ")[0] { return .None }
+        }
+        codes.push(match turn {
+            .Place { at, bug } => at.index() * 8 + bug.index(),
+            .Move { from, to } => 10000 + from.index() * 1024 + to.index(),
+            .Pass => 2000000,
+        })
+    }
+    codes.sort()
+    .Some(move codes)
+}
+
+test "a refused bestmove doesn't bring back an old line" {
+    provide { std.sys.Clock.Fixed, search.Alone } {
+        let s = server(.Wasm)
+        let _ = reply(mut s, "newgame Base")
+        let _ = reply(mut s, "bestmove depth 2")
+        assert !reply(mut s, "pv").starts_with("err")
+        let _ = reply(mut s, "play wS1")
+        assert reply(mut s, "bestmove depth 0").starts_with("err")
+        assert reply(mut s, "pv").starts_with("err")
+    }
+}
+
+test "a finished game takes no more turns" {
+    provide { std.sys.Clock.Fixed, search.Alone } {
+        for case in suite() {
+            if case.game.contains("InProgress") || case.game.contains("NotStarted") { continue }
+            let s = server(.Wasm)
+            let _ = reply(mut s, "newgame ${case.game}")
+            assert reply(mut s, "validmoves") == ""
+            assert reply(mut s, "pass").starts_with("invalidmove")
+        }
+    }
+}
+
+test "the UHP test suite" {
+    provide { std.sys.Clock.Fixed, search.Alone } {
+        let cases = suite()
+        assert cases.len() == 21
+        for case in cases {
+            let fields = case.game.split(";")
+            let s = server(.Wasm)
+            let state = reply(mut s, "newgame ${fields[0]}")
+            for k in 3..fields.len() { state = reply(mut s, "play ${fields[k]}") }
+            std.test.assert_eq(case.name, state.split(";")[1].clone(), fields[1].clone())
+            if fields[1] == "InProgress" {
+                let actual = reply(mut s, "validmoves")
+                let .Some(g) = s.game() else { return }
+                let expected = turns_named(g, case.moves)
+                assert expected.is_some()
+                std.test.assert_eq(case.name, turns_named(g, actual), expected)
+            }
+        }
+    }
+}

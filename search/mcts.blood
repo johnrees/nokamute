@@ -1,0 +1,232 @@
+/// Monte Carlo tree search: play random games from a position and favor the turns that win them.
+namespace search
+
+/// Random games that last this long count as draws.
+priv const MAX_PLAYOUT: u64 = 200
+
+/// Random games from a position before its turns get statistics of their own.
+priv const PLAYOUTS_BEFORE_EXPANDING: u64 = 5
+
+/// Random turns between looks at the clock.
+priv const TURNS_PER_CLOCK: u64 = 8
+
+/// How a game went for whoever took the turn leading up to it.
+@derive(Copy, Eq)
+priv enum Played {
+    /// Won or lost whatever anyone does.
+    Proven { won: bool }
+    /// 1 for a win, -1 for a loss, 0 for a draw.
+    Sampled { score: i64 }
+}
+
+/// A turn in the tree, and the games played through it.
+@derive(Copy)
+priv struct Branch {
+    priv turn: hive.Turn
+    priv visits: u64 = 0
+    /// Wins minus losses for whoever takes `turn`.
+    priv score: i64 = 0
+    /// Whether `turn` wins, once that's certain.
+    priv proven: Option<bool> = .None
+    /// Where the answers to `turn` sit in the tree. None until it's expanded.
+    priv first: u64 = 0
+    priv count: u64 = 0
+}
+
+priv struct Tree {
+    /// The root comes first.
+    priv branches: Vec<Branch>
+    /// The branches from the root to where the current game leaves the tree.
+    priv path: Vec<u64>
+    priv turns: Vec<hive.Turn>
+    priv rng: std.rand.Rng
+    priv until_clock: u64
+}
+
+/// Searches until the limit, where a depth of `d` stands for `6 * 5^d` games, and returns the best turn.
+priv fn play_out(mut report: Report, g: hive.Game, seed: u64, limit: Limit, start: u64) -> hive.Turn
+needs { std.sys.Clock } {
+    let t = Tree {
+        branches: [Branch { turn: .Pass }]
+        path: []
+        turns: []
+        rng: root_rng(g, seed)
+        until_clock: TURNS_PER_CLOCK
+    }
+    t.expand(0, g)
+    let stop = stop_after(limit, start)
+    let games: u64 = match limit {
+        .Time(_) => std.u64.MAX,
+        .Depth(depth) | .DepthOrTime { depth, .. } => games_for(depth),
+    }
+    let board = g.clone()
+    while report.nodes < games && t.branches[0].proven is .None {
+        try { t.play(mut board, stop)? } catch { Stopped { .. } => break }
+        report.nodes += 1
+    }
+
+    let best = t.best_answer(0, false)
+    report.line.push(t.branches[best].turn)
+    let at = best
+    while t.branches[at].count > 0 {
+        at = t.best_answer(at, false)
+        if t.branches[at].visits == 0 { break }
+        report.line.push(t.branches[at].turn)
+    }
+    report.time = since(start)
+    t.branches[best].turn
+}
+
+priv fn games_for(depth: u8) -> u64 {
+    let n = PLAYOUTS_BEFORE_EXPANDING + 1
+    for _ in 0..depth { n = n.saturating_mul(5) }
+    n
+}
+
+/// Gives `at` a branch for every legal answer. `g` is the position after it, and isn't over.
+priv fn Tree.expand(mut t: Tree, at: u64, g: hive.Game) {
+    t.turns.clear()
+    g.turns(mut t.turns)
+    t.branches[at].first = t.branches.len()
+    t.branches[at].count = t.turns.len()
+    for turn in t.turns { t.branches.push(Branch { turn }) }
+}
+
+/// The most promising answer to `at`, any of them if several are. Exploring adds a bonus for those that
+/// have hardly been tried.
+priv fn Tree.best_answer(mut t: Tree, at: u64, exploring: bool) -> u64 {
+    let Branch { first, count, visits, .. } = t.branches[at]
+    let log_visits = std.f64.log2(std.num.max(visits, 1).to_f64())
+    let best = first
+    let best_score = -2.0
+    let ties: u64 = 0
+    for i in first..first + count {
+        let score = promise(t.branches[i], exploring, log_visits)
+        if score > best_score {
+            best = i
+            best_score = score
+            ties = 1
+        } else if score == best_score {
+            ties += 1
+            if t.rng.below(ties) == 0 { best = i }
+        }
+    }
+    best
+}
+
+/// Upper confidence bound of a branch's win rate, or just the win rate when not exploring.
+priv fn promise(b: Branch, exploring: bool, log_visits: f64) -> f64 {
+    match b.proven {
+        .Some(true) => return std.f64.INFINITY,
+        // Below anything else, but still there to pick if every turn loses.
+        .Some(false) => return -1.0,
+        .None => {},
+    }
+    if b.visits == 0 { return if exploring { std.f64.INFINITY } else { 0.0 } }
+    let visits = b.visits.to_f64()
+    let rate = (b.score.to_f64() + visits) / (2.0 * visits)
+    if exploring { rate + std.f64.sqrt(2.0 * log_visits / visits) } else { rate }
+}
+
+/// Plays one game: down the tree, out at random, and back up with the result.
+priv fn Tree.play(mut t: Tree, mut g: hive.Game, stop: Stop) needs { std.sys.Clock } fails { Stopped } {
+    t.path.clear()
+    let at: u64 = 0
+    let is_new = false
+    let played: Played = loop {
+        t.path.push(at)
+        if t.branches[at].proven is .Some(won) { break .Proven { won } }
+        t.branches[at].visits += 1
+        if is_new { break t.random_game(mut g, stop)? }
+        if t.branches[at].count == 0 {
+            if t.branches[at].visits <= PLAYOUTS_BEFORE_EXPANDING { break t.random_game(mut g, stop)? }
+            if g.outcome() is .Some(o) { break finished(o, g.to_move().other()) }
+            t.expand(at, g)
+            is_new = true
+        }
+        at = t.best_answer(at, true)
+        g.apply(t.branches[at].turn)
+    }
+
+    let i = t.path.len()
+    while i > 0 {
+        i -= 1
+        let here = t.path[i]
+        match played {
+            .Proven { won } => t.branches[here].proven = .Some(won),
+            .Sampled { score } => t.branches[here].score += score,
+        }
+        if i > 0 {
+            played = t.seen_from_above(played, t.path[i - 1])
+            let _ = g.undo() ?? .Pass
+        }
+    }
+}
+
+/// What an answer's result means for the turn it answers, `parent`.
+priv fn Tree.seen_from_above(t: Tree, answer: Played, parent: u64) -> Played {
+    match answer {
+        .Sampled { score } => .Sampled { score: -score },
+        .Proven { won: true } => .Proven { won: false },
+        .Proven { won: false } => {
+            let Branch { first, count, .. } = t.branches[parent]
+            for i in first..first + count {
+                if t.branches[i].proven != .Some(false) { return .Sampled { score: 1 } }
+            }
+            .Proven { won: true }
+        },
+    }
+}
+
+priv fn finished(o: hive.Outcome, mover: hive.Color) -> Played {
+    match o {
+        .Win(winner) => .Proven { won: winner == mover },
+        .Draw => .Sampled { score: 0 },
+    }
+}
+
+/// Plays random turns until the game ends, then takes them back.
+priv fn Tree.random_game(mut t: Tree, mut g: hive.Game, stop: Stop) -> Played needs { std.sys.Clock } fails { Stopped } {
+    let mover = g.to_move().other()
+    if g.outcome() is .Some(o) { return finished(o, mover) }
+    let length: u64 = 0
+    let score: i64 = 0
+    while length < MAX_PLAYOUT {
+        t.until_clock -= 1
+        if t.until_clock == 0 {
+            t.until_clock = TURNS_PER_CLOCK
+            stop.check_clock()
+        }
+        if stop.has_fired() { fail Stopped {} }
+        g.apply(t.random_turn(mut g))
+        length += 1
+        if g.outcome() is .Some(o) {
+            score = std.num.clamp(final_value(o, mover), -1, 1)
+            break
+        }
+    }
+    for _ in 0..length { let _ = g.undo() ?? .Pass }
+    .Sampled { score }
+}
+
+/// A winning turn if there is one, or else any.
+priv fn Tree.random_turn(mut t: Tree, mut g: hive.Game) -> hive.Turn {
+    t.turns.clear()
+    g.turns(mut t.turns)
+    let n = t.turns.len()
+    let start = t.rng.below(n)
+    let me = g.to_move()
+    let target = g.queen(me.other())
+    let nearly_surrounded = g.queen_neighbors(me.other()) == 5
+    for k in 0..n {
+        let turn = t.turns[(start + k) % n]
+        // Only filling the last gap can win, or a pillbug throwing the queen into one.
+        let throws_queen = if turn is .Move { from, .. } { target == .Some(from) } else { false }
+        if !nearly_surrounded && !throws_queen { continue }
+        g.apply(turn)
+        let wins = g.outcome() == .Some(.Win(me))
+        let _ = g.undo() ?? .Pass
+        if wins { return turn }
+    }
+    t.turns[start]
+}

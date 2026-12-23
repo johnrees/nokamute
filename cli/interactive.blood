@@ -1,0 +1,137 @@
+/// `cli`: play, analyse and take back turns by hand, with the engine when asked.
+namespace nokamute
+
+/// Reads a game string or a game type.
+pub fn load_game(text: str) -> hive.Game fails { BadUsage } {
+    try {
+        hive.Game.from_game_string(text)?
+    } catch {
+        _ => fail BadUsage { message: "not a game string: '$text'" }
+    }
+}
+
+/// What the last search did, for `--verbose`.
+pub fn say_report(e: search.Engine, g: hive.Game) needs { std.sys.Stdio } {
+    for step in e.report().steps {
+        say_line("depth ${step.depth}: ${g.move_string(step.best)} value ${step.value}, ${step.nodes} nodes in ${brief_time(step.time.ns.to_u64())}")
+    }
+}
+
+/// The number that follows a command word, if any.
+priv fn argument(line: str) -> Option<u64> {
+    for word in line.split(" ") {
+        let n: Option<u64> = try std.num.parse_u64(word)
+        if n is .Some(_) { return n }
+    }
+    .None
+}
+
+priv struct Session {
+    priv game: hive.Game
+    priv engine: search.Engine
+    /// The ply before each command that took a turn, for `undo`.
+    priv marks: Vec<u64>
+    /// The position the last `ai` searched and the line it expected.
+    priv searched: hive.Game
+    priv line: Vec<hive.Turn>
+}
+
+priv fn Session.take(mut s: Session, turn: hive.Turn) {
+    s.marks.push(s.game.ply())
+    s.game.apply(turn)
+}
+
+priv fn Session.think(mut s: Session, limit: search.Limit) needs { std.sys.Stdio, search.Runner } {
+    let .Some(turn) = search.Runner.best_turn(mut s.engine, s.game, limit) else { return }
+    if s.engine.options().verbose { say_report(s.engine, s.game) }
+    s.searched = s.game.clone()
+    s.line = s.engine.principal_variation().to_vec()
+    s.take(turn)
+}
+
+/// One `mcts` turn, from a search of its own.
+priv fn Session.sample(mut s: Session) needs { search.Runner } {
+    let options = s.engine.options()
+    options.strategy = .Mcts
+    let sampler = search.Engine.new(options)
+    if search.Runner.best_turn(mut sampler, s.game, .Time(std.time.seconds(5))) is .Some(turn) { s.take(turn) }
+}
+
+priv fn Session.undo(mut s: Session) {
+    let mark = s.marks.pop() catch { NotFound { .. } => return }
+    while s.game.ply() > mark {
+        let _ = s.game.undo() catch { hive.NothingToUndo { .. } => break }
+    }
+}
+
+priv fn Session.show_line(s: Session) needs { std.sys.Stdio } {
+    let board = s.searched.clone()
+    for i in 0..s.line.len() {
+        board.apply(s.line[i])
+        if i > 0 {
+            say_line("Principal variation depth $i")
+            say(board.picture([]))
+        }
+    }
+    say_line("Current game:")
+}
+
+pub fn interact(options: search.Options) needs { std.sys.Stdio, search.Runner } fails { InputClosed } {
+    let input = Lines.new()
+    let s = Session {
+        game: hive.Game.new(hive.BASE_MLP)
+        engine: search.Engine.new(options)
+        marks: []
+        searched: hive.Game.new(hive.BASE_MLP)
+        line: []
+    }
+    let turns: Vec<hive.Turn> = []
+    loop {
+        if s.game.outcome() is .Some(outcome) {
+            say(s.game.picture([]))
+            say_line(if outcome is .Draw { "Game over. Draw." } else { "Game over." })
+            break
+        }
+        turns.clear()
+        s.game.turns(mut turns)
+        if turns[0] == .Pass {
+            s.game.apply(.Pass)
+            continue
+        }
+        say(s.game.picture([]))
+        let line = ask(mut input, "${s.game.to_move().name()} to move: ")?
+        if line.starts_with("ai") {
+            let limit: search.Limit = if argument(line) is .Some(depth) && depth >= 1 && depth <= 255 {
+                .Depth(depth.to_u8())
+            } else {
+                .Time(std.time.seconds(5))
+            }
+            s.think(limit)
+        } else if line.starts_with("mcts") {
+            s.sample()
+        } else if line.starts_with("move") {
+            if pick_movement(mut input, s.game, turns.view_of())? is .Some(turn) { s.take(turn) }
+        } else if line.starts_with("place") {
+            if pick_placement(mut input, s.game, turns.view_of())? is .Some(turn) { s.take(turn) }
+        } else if line.starts_with("pass") {
+            s.take(.Pass)
+        } else if line.starts_with("undo") {
+            s.undo()
+        } else if line.starts_with("pv") {
+            s.show_line()
+        } else if line.starts_with("newgame") {
+            let text = ask(mut input, "Game type? ")?
+            try {
+                s.game = load_game(text)?
+                s.marks.clear()
+                s.line.clear()
+            } catch {
+                BadUsage { .. } => say_line("Invalid game string")
+            }
+        } else if line.starts_with("q") || line.starts_with("exit") {
+            break
+        } else {
+            say_line("commands: ai [depth], mcts, pv, move, place, pass, undo, newgame, quit")
+        }
+    }
+}

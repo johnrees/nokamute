@@ -1,0 +1,73 @@
+/// The pieces and who owns them.
+namespace hive
+
+@derive(Copy, Eq)
+pub enum Color { White, Black }
+
+pub fn Color.index(c: Color) -> u64 { match c { .White => 0, .Black => 1 } }
+
+pub fn Color.other(c: Color) -> Color { match c { .White => .Black, .Black => .White } }
+
+@derive(Copy, Eq, Ord)
+pub enum Bug { Queen, Grasshopper, Spider, Ant, Beetle, Mosquito, Ladybug, Pillbug }
+
+pub const BUGS: [Bug; 8] = [.Queen, .Grasshopper, .Spider, .Ant, .Beetle, .Mosquito, .Ladybug, .Pillbug]
+
+/// How many of each bug a player owns in a full game, by `Bug.index`.
+pub const FULL_HAND: [u8; 8] = [1, 3, 2, 3, 2, 1, 1, 1]
+
+pub fn Bug.index(b: Bug) -> u64 {
+    match b {
+        .Queen => 0, .Grasshopper => 1, .Spider => 2, .Ant => 3,
+        .Beetle => 4, .Mosquito => 5, .Ladybug => 6, .Pillbug => 7,
+    }
+}
+
+/// Whether this bug only ever moves itself by crawling along the edge of the hive.
+pub fn Bug.is_crawler(b: Bug) -> bool { b is .Ant | .Queen | .Spider | .Pillbug }
+
+/// Which expansion bugs are in play.
+@derive(Copy, Eq)
+pub struct Expansions { pub mosquito: bool, pub ladybug: bool, pub pillbug: bool }
+
+pub const BASE: Expansions = Expansions { mosquito: false, ladybug: false, pillbug: false }
+pub const BASE_MLP: Expansions = Expansions { mosquito: true, ladybug: true, pillbug: true }
+
+pub fn Expansions.hand(e: Expansions) -> [u8; 8] {
+    let hand = FULL_HAND
+    if !e.mosquito { hand[5] = 0 }
+    if !e.ladybug { hand[6] = 0 }
+    if !e.pillbug { hand[7] = 0 }
+    hand
+}
+
+/// The visible bug on a cell, packed into one byte. Zero means the cell is empty.
+///
+///     bit 7      color
+///     bits 4-6   bug
+///     bits 2-3   which of the player's bugs of that kind, from 1
+///     bits 0-1   stack height, capped at 3 (`Game.height` has the exact one)
+@derive(Copy, Eq)
+pub struct Tile { priv bits: u8 }
+
+pub const EMPTY: Tile = Tile { bits: 0 }
+
+priv fn new_tile(bug: Bug, number: u8, color: Color, height: u8) -> Tile {
+    Tile { bits: (color.index().to_u8() << 7) | (bug.index().to_u8() << 4) | (number << 2) | std.num.min(height, 3) }
+}
+
+@inline
+pub fn Tile.is_occupied(t: Tile) -> bool { t.bits != 0 }
+
+@inline
+pub fn Tile.color(t: Tile) -> Color { if t.bits >> 7 == 0 { .White } else { .Black } }
+
+@inline
+pub fn Tile.bug(t: Tile) -> Bug { BUGS[((t.bits >> 4) & 7).to_u64()] }
+
+pub fn Tile.number(t: Tile) -> u8 { (t.bits >> 2) & 3 }
+
+@inline
+pub fn Tile.capped_height(t: Tile) -> u8 { t.bits & 3 }
+
+pub fn Tile.is_stacked(t: Tile) -> bool { t.capped_height() > 1 }

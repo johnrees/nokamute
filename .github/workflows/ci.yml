@@ -5,51 +5,26 @@ on: [push, pull_request]
 jobs:
   ci_build:
     name: CI Build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-    - name: Checkout
-      uses: actions/checkout@v4
-    - name: Get git tags
-      run: git fetch --tags --unshallow -f
+    - uses: actions/checkout@v4
+    - uses: oven-sh/setup-bun@v2
+    - run: sh .github/install-blood.sh
 
-    - name: Run Tests
-      run: cargo test
-
-    - name: Run UHP testsuite
-      run: cargo run -- --strategy=random uhp-debug target/debug/nokamute --strategy=random
-
-    - name: Check that benchmarks build
-      run: cargo build --benches
-
-    - name: Check formatting
-      run: cargo fmt -- --check
-
-    - name: Run linter
-      run: cargo clippy --version && cargo clippy --no-deps -- -D warnings
-
-    - uses: jetli/wasm-pack-action@v0.4.0
-    - uses: jetli/wasm-bindgen-action@v0.2.0
-    - run: rustup target add wasm32-unknown-unknown
-    - name: Wasm Tests
-      run: RUSTFLAGS='--cfg getrandom_backend="wasm_js"' wasm-pack test --node
+    - run: blood check
+    - run: blood lint hive search uhp cli wasm
+    - run: blood test
 
     - name: Build Release
-      run: sh ./.github/release.sh
+      run: sh .github/release.sh
+    - name: Run UHP testsuite
+      run: ./nokamute --strategy=random uhp-debug ./nokamute --strategy=random
+    - name: Wasm Tests
+      run: bun test ./wasm/test
 
-    - name: Upload Linux Build Artifacts
-      uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@v4
       with:
-        name: nokamute_linux_amd64.tar.gz
-        path: nokamute_linux_amd64.tar.gz
-    
-    - name: Upload Windows Build Artifacts
-      uses: actions/upload-artifact@v4
-      with:
-        name: nokamute_win64.zip
-        path: nokamute_win64.zip
-
-    - name: Upload Wasm Build Artifacts
-      uses: actions/upload-artifact@v4
-      with:
-        name: nokamute_wasm32.zip
-        path: nokamute_wasm32.zip
+        name: nokamute
+        path: |
+          nokamute_linux_amd64.tar.gz
+          nokamute_wasm32.zip

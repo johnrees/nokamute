@@ -1,0 +1,23 @@
+{
+  "name": "nokamute",
+  "type": "module",
+  "collaborators": [
+    "Eric Roshan-Eisner <eric.d.eisner@gmail.com>"
+  ],
+  "description": "Hive AI focused on speed",
+  "version": "2.0.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/edre/nokamute"
+  },
+  "files": [
+    "nokamute_bg.wasm",
+    "nokamute_bg.wasm.d.ts",
+    "nokamute.js",
+    "nokamute.d.ts"
+  ],
+  "main": "nokamute.js",
+  "types": "nokamute.d.ts",
+  "sideEffects": false
+}

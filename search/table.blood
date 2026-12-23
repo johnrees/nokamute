@@ -1,0 +1,159 @@
+/// Remembers what earlier searches found, by position key. Any number of threads can share one.
+namespace search
+
+/// What a stored value says about the true one.
+@derive(Copy, Eq)
+pub enum Bound { Exact, Upper, Lower }
+
+@derive(Copy)
+pub struct Entry {
+    /// Kept to 24 bits. Anything further out is clamped.
+    pub value: i64
+    pub depth: u8
+    pub bound: Bound
+    pub best: hive.Turn
+}
+
+/// Buckets of two entries. The first slot keeps the deepest result of the current search, and the second
+/// takes whatever the first turns away.
+///
+/// An entry is two words, its packed data and `key ^ data`. Nothing locks them, so a reader can see the
+/// halves of two different writes, but then the words don't combine to its key and it's a miss.
+pub struct Table {
+    priv words: Vec<std.sync.Atomic<u64>>
+    priv buckets: u64
+    priv generation: u64
+    /// Marks for the positions being searched right now.
+    priv busy: Vec<std.sync.Atomic<u64>>
+}
+
+priv const BUCKET_WORDS: u64 = 4
+priv const BUCKET_BYTES: u64 = 32
+priv const BUSY_MASK: u64 = (1 << 14) - 1
+
+/// A table that fits in `mib` MiB, or one bucket if that's zero.
+pub fn Table.new(mib: u64) -> Table {
+    let buckets = std.num.clamp(mib.saturating_mul(1 << 20) / BUCKET_BYTES, 1, 1 << 32)
+    Table {
+        words: std.Vec.zeroed_atomic_u64(buckets * BUCKET_WORDS)
+        buckets
+        generation: 0
+        busy: std.Vec.zeroed_atomic_u64(BUSY_MASK + 1)
+    }
+}
+
+/// Starts a new search: everything already stored gives way to what comes next.
+pub fn Table.advance(mut t: Table) { t.generation = (t.generation + 1) & 255 }
+
+/// The four words of the bucket for `key`. The key's low bits lead, because positions that differ only in
+/// the bug that moved last differ only there.
+@inline
+priv fn Table.bucket(t: Table, key: u64) -> [std.sync.Atomic<u64>] {
+    let at = (((key.rotate_right(10) >> 32) * t.buckets) >> 32) * BUCKET_WORDS
+    t.words.view_of()[at..at + BUCKET_WORDS]
+}
+
+/// What's stored for this position, if anything.
+@inline
+pub fn Table.probe(t: Table, key: u64) -> Option<Entry> {
+    let b = t.bucket(key)
+    if read(key, b[0].load(.Relaxed), b[1].load(.Relaxed)) is .Some(e) { return .Some(e) }
+    read(key, b[2].load(.Relaxed), b[3].load(.Relaxed))
+}
+
+/// Files a result over a shallower or older one, or else over whatever came last.
+pub fn Table.store(t: Table, key: u64, e: Entry) {
+    let b = t.bucket(key)
+    let slot = slot_for(b[0].load(.Relaxed), t.generation, e.depth)
+    let data = pack(e, t.generation)
+    b[slot].store(data, .Relaxed)
+    b[slot + 1].store(key ^ data, .Relaxed)
+}
+
+/// Marks a position as being searched `depth` deep, until `Table.leave`.
+///
+/// Only a hint, so that other threads can try something else first. Positions can share a mark, and then the
+/// last one in replaces the other.
+@inline
+pub fn Table.enter(t: Table, key: u64, depth: u8) {
+    let busy = t.busy.view_of()
+    busy[key & BUSY_MASK].store(mark(key, depth), .Relaxed)
+}
+
+@inline
+pub fn Table.leave(t: Table, key: u64) {
+    let busy = t.busy.view_of()
+    busy[key & BUSY_MASK].store(0, .Relaxed)
+}
+
+@inline
+pub fn Table.is_busy(t: Table, key: u64, depth: u8) -> bool {
+    let busy = t.busy.view_of()
+    busy[key & BUSY_MASK].load(.Relaxed) == mark(key, depth)
+}
+
+@inline
+priv fn mark(key: u64, depth: u8) -> u64 { key ^ (depth.to_u64() << 56) }
+
+/// What a slot's two words hold for `key`.
+@inline
+priv fn read(key: u64, data: u64, check: u64) -> Option<Entry> {
+    if data ^ check == key { unpack(data) } else { .None }
+}
+
+/// Which slot of a bucket a new entry goes in, given what the first one holds.
+@inline
+priv fn slot_for(deep: u64, generation: u64, depth: u8) -> u64 {
+    if generation_of(deep) == generation && depth_of(deep) > depth.to_u64() { 2 } else { 0 }
+}
+
+// An entry's data, from the low bits up. A zero kind marks an empty slot.
+//
+//     0-1    kind of turn: 1 place, 2 move, 3 pass
+//     2-11   the cell it starts from, or the one a bug is placed on
+//     12-21  the cell it ends on, or the bug placed
+//     22-23  bound
+//     24-31  depth
+//     32-39  generation
+//     40-63  value, signed
+priv const CELL_MASK: u64 = 1023
+priv const MIN_VALUE: i64 = -8_388_608
+priv const MAX_VALUE: i64 = 8_388_607
+
+@inline
+priv fn depth_of(data: u64) -> u64 { (data >> 24) & 255 }
+
+@inline
+priv fn generation_of(data: u64) -> u64 { (data >> 32) & 255 }
+
+@inline
+priv fn pack(e: Entry, generation: u64) -> u64 {
+    let turn: u64 = match e.best {
+        .Place { at, bug } => 1 | (at.index() << 2) | (bug.index() << 12),
+        .Move { from, to } => 2 | (from.index() << 2) | (to.index() << 12),
+        .Pass => 3,
+    }
+    let bound: u64 = match e.bound { .Exact => 0, .Upper => 1, .Lower => 2 }
+    let value = std.num.clamp(e.value, MIN_VALUE, MAX_VALUE).cast_unsigned() << 40
+    turn | (bound << 22) | (e.depth.to_u64() << 24) | (generation << 32) | value
+}
+
+/// Total: words nobody packed give either a well-formed entry or `.None`.
+@inline
+priv fn unpack(data: u64) -> Option<Entry> {
+    let a = (data >> 2) & CELL_MASK
+    let b = (data >> 12) & CELL_MASK
+    let best: hive.Turn = match data & 3 {
+        1 => .Place { at: hive.Hex.wrap(a), bug: hive.BUGS[b & 7] },
+        2 => .Move { from: hive.Hex.wrap(a), to: hive.Hex.wrap(b) },
+        3 => .Pass,
+        _ => return .None,
+    }
+    let bound: Bound = match (data >> 22) & 3 {
+        0 => .Exact,
+        1 => .Upper,
+        2 => .Lower,
+        _ => return .None,
+    }
+    .Some(Entry { value: data.cast_signed() >> 40, depth: depth_of(data).to_u8(), bound, best })
+}

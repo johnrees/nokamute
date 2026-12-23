@@ -1,0 +1,334 @@
+/// The rules of Hive written the slow, obvious way, straight from the rule book, to check the fast ones
+/// against. Nothing here uses `Game`, a bit trick, or the wrapping grid.
+namespace hive
+
+/// A cell on a flat plane that never wraps.
+@derive(Copy, Eq, Hash)
+pub struct Spot { pub x: i64, pub y: i64 }
+
+/// Clockwise from the north-west, like `DIRS`.
+pub const AROUND: [Spot; 6] = [
+    Spot { x: -1, y: -1 }, Spot { x: 0, y: -1 }, Spot { x: 1, y: 0 },
+    Spot { x: 1, y: 1 }, Spot { x: 0, y: 1 }, Spot { x: -1, y: 0 },
+]
+
+pub fn Spot.toward(s: Spot, i: u64) -> Spot { Spot { x: s.x + AROUND[i].x, y: s.y + AROUND[i].y } }
+
+pub fn Spot.around(s: Spot) -> Vec<Spot> { [s.toward(i) for i in 0..6] }
+
+pub fn Spot.touches(s: Spot, other: Spot) -> bool {
+    let x = other.x - s.x
+    let y = other.y - s.y
+    // The six neighbors are the offsets of length one on this slanted grid.
+    x * x + y * y - x * y == 1
+}
+
+/// Where this spot is on the engine's grid.
+pub fn Spot.hex(s: Spot) -> Hex { Hex.wrap((START.index().to_i64() + 32 * s.y + s.x + 1024 * 1024).to_u64()) }
+
+/// One bug on the table. `level` counts from 1 at the bottom of a stack.
+@derive(Copy, Eq)
+pub struct Piece { pub at: Spot, pub level: u64, pub color: Color, pub bug: Bug }
+
+@derive(Copy, Eq)
+pub enum Step {
+    Enter { at: Spot, bug: Bug }
+    Shift { from: Spot, to: Spot }
+    Skip
+}
+
+pub fn Step.turn(s: Step) -> Turn {
+    match s {
+        .Enter { at, bug } => .Place { at: at.hex(), bug },
+        .Shift { from, to } => .Move { from: from.hex(), to: to.hex() },
+        .Skip => .Pass,
+    }
+}
+
+/// One rule broken, to show that the comparison notices.
+@derive(Copy, Eq)
+pub enum Flaw { IgnorePins, ThrowRested, ClimbPastGate, CrawlPastGate, SpiderDoublesBack, LateQueen }
+
+/// Everything the rules say matters about a position.
+@derive(Eq)
+pub struct Table {
+    pub pieces: Vec<Piece>
+    pub hands: [[u8; 8]; 2]
+    /// Turns taken so far by both players.
+    pub ply: u64
+    /// The bug that was moved last turn. It can't be moved again yet.
+    pub rested: Option<Spot>
+    pub flaw: Option<Flaw>
+}
+
+pub fn Table.new(hands: [[u8; 8]; 2], flaw: Option<Flaw>) -> Table {
+    Table { pieces: [], hands, ply: 0, rested: .None, flaw }
+}
+
+pub fn Table.to_move(t: Table) -> Color { if t.ply % 2 == 0 { .White } else { .Black } }
+
+pub fn Table.height(t: Table, at: Spot) -> u64 {
+    let n: u64 = 0
+    for p in t.pieces { if p.at == at { n += 1 } }
+    n
+}
+
+pub fn Table.top(t: Table, at: Spot) -> Option<Piece> {
+    let height = t.height(at)
+    for p in t.pieces { if p.at == at && p.level == height { return .Some(p) } }
+    .None
+}
+
+pub fn Table.tops(t: Table) -> Vec<Piece> { [p for p in t.pieces if p.level == t.height(p.at)] }
+
+/// The table with the top bug at `at` picked up.
+pub fn Table.lifted(t: Table, at: Spot) -> Table {
+    let height = t.height(at)
+    Table {
+        pieces: [p for p in t.pieces if p.at != at || p.level != height]
+        hands: t.hands, ply: t.ply, rested: t.rested, flaw: t.flaw
+    }
+}
+
+/// Flood fills from one bug and sees whether it got to all of them.
+pub fn Table.is_one_hive(t: Table) -> bool {
+    if t.pieces.len() == 0 { return true }
+    let reached: Vec<Spot> = [t.pieces[0].at]
+    let i: u64 = 0
+    while i < reached.len() {
+        for p in t.pieces {
+            if p.at.touches(reached[i]) && !reached.contains(p.at) { reached.push(p.at) }
+        }
+        i += 1
+    }
+    for p in t.pieces { if !reached.contains(p.at) { return false } }
+    true
+}
+
+/// Whether picking up the bug at `at` leaves the others in one group, as the One Hive rule asks.
+pub fn Table.is_free(t: Table, at: Spot) -> bool { t.height(at) > 1 || t.lifted(at).is_one_hive() }
+
+/// How many of the two cells that touch both `a` and `b` hold a stack taller than `level`.
+priv fn Table.walls(t: Table, a: Spot, b: Spot, level: u64) -> u64 {
+    [p for p in t.pieces if p.level == level + 1 && p.at.touches(a) && p.at.touches(b)].len()
+}
+
+/// A step along the ground: it has to fit between the bugs on either side and keep touching one of them.
+/// `t` doesn't have the moving bug on it.
+priv fn Table.can_crawl(t: Table, from: Spot, to: Spot) -> bool {
+    if t.height(from) > 0 || t.height(to) > 0 { return false }
+    let filled = t.walls(from, to, 0)
+    if t.flaw == .Some(.CrawlPastGate) { return filled > 0 }
+    filled == 1
+}
+
+/// A step that starts or ends on top of the hive: it's blocked when the stacks on both sides are taller
+/// than the higher end.
+priv fn Table.can_climb(t: Table, from: Spot, to: Spot) -> bool {
+    let level = std.num.max(t.height(from), t.height(to))
+    level > 0 && (t.flaw == .Some(.ClimbPastGate) || t.walls(from, to, level) < 2)
+}
+
+priv fn Table.crawls_from(t: Table, at: Spot) -> Vec<Spot> { [s for s in at.around() if t.can_crawl(at, s)] }
+
+priv fn Table.climbs_from(t: Table, at: Spot) -> Vec<Spot> { [s for s in at.around() if t.can_climb(at, s)] }
+
+/// Everywhere a bug that moves like `bug` can go from `from`. `t` doesn't have the moving bug on it.
+priv fn Table.reach(t: Table, from: Spot, bug: Bug) -> Vec<Spot> {
+    match bug {
+        .Queen | .Pillbug => t.crawls_from(from),
+        .Beetle => {
+            let out = t.crawls_from(from)
+            out.append_move(t.climbs_from(from))
+            out
+        },
+        .Grasshopper => {
+            let out: Vec<Spot> = []
+            for i in 0..6 {
+                let to = from.toward(i)
+                if t.height(to) == 0 { continue }
+                while t.height(to) > 0 { to = to.toward(i) }
+                out.push(to)
+            }
+            out
+        },
+        .Spider => {
+            let out: Vec<Spot> = []
+            for a in t.crawls_from(from) {
+                for b in t.crawls_from(a) {
+                    for c in t.crawls_from(b) {
+                        let path = [from, a, b, c]
+                        if is_simple(path) || (t.flaw == .Some(.SpiderDoublesBack) && c != from) { out.push(c) }
+                    }
+                }
+            }
+            out
+        },
+        .Ant => {
+            let reached: Vec<Spot> = [from]
+            let i: u64 = 0
+            while i < reached.len() {
+                for s in t.crawls_from(reached[i]) { if !reached.contains(s) { reached.push(s) } }
+                i += 1
+            }
+            [s for s in reached if s != from]
+        },
+        .Ladybug => {
+            let out: Vec<Spot> = []
+            for a in t.climbs_from(from) {
+                if t.height(a) == 0 { continue }
+                for b in t.climbs_from(a) {
+                    if t.height(b) == 0 { continue }
+                    for c in t.climbs_from(b) { if t.height(c) == 0 && c != from { out.push(c) } }
+                }
+            }
+            out
+        },
+        // It only copies others, and `Table.kinds` has done that already.
+        .Mosquito => [],
+    }
+}
+
+priv fn is_simple(path: [Spot]) -> bool {
+    for i in 0..path.len() { for k in 0..i { if path[i] == path[k] { return false } } }
+    true
+}
+
+/// What the top bug at `at` can act as.
+priv fn Table.kinds(t: Table, p: Piece) -> Vec<Bug> {
+    if p.bug != .Mosquito {
+        // Anything on top of the hive that isn't a mosquito is a beetle already.
+        return [p.bug]
+    }
+    if p.level > 1 { return [.Beetle] }
+    let out: Vec<Bug> = []
+    for s in p.at.around() {
+        if t.top(s) is .Some(near) && !out.contains(near.bug) { out.push(near.bug) }
+    }
+    out
+}
+
+/// A pillbug's throws: a neighbor goes up over the pillbug and down into an empty cell beside it.
+priv fn Table.throws(t: Table, by: Spot, mut out: Vec<Step>) {
+    for from in by.around() {
+        if t.height(from) != 1 { continue }
+        if t.rested == .Some(from) && t.flaw != .Some(.ThrowRested) { continue }
+        if !t.is_free(from) { continue }
+        let rest = t.lifted(from)
+        if !rest.can_climb(from, by) { continue }
+        for to in by.around() {
+            if t.height(to) == 0 && rest.can_climb(by, to) { out.push(.Shift { from, to }) }
+        }
+    }
+}
+
+priv fn Table.placements(t: Table, mut out: Vec<Step>) {
+    let me = t.to_move()
+    let hand = t.hands[me.index()]
+    let spots: Vec<Spot> = []
+    if t.ply == 0 {
+        spots.push(Spot { x: 0, y: 0 })
+    } else {
+        for p in t.tops() {
+            if t.ply > 1 && p.color != me { continue }
+            for s in p.at.around() { if t.height(s) == 0 && !spots.contains(s) { spots.push(s) } }
+        }
+    }
+    for at in spots {
+        if t.ply > 1 {
+            if at.around().any({ s => t.top(s) is .Some(p) && p.color != me }) { continue }
+        }
+        for bug in BUGS {
+            if hand[bug.index()] == 0 { continue }
+            // Tournament rule: no queen on the first turn. She has to be down by the fourth.
+            if t.ply < 2 && bug == .Queen { continue }
+            if t.ply >= 6 && hand[0] > 0 && bug != .Queen && t.flaw != .Some(.LateQueen) { continue }
+            out.push(.Enter { at, bug })
+        }
+    }
+}
+
+/// Every legal step, each one once.
+pub fn Table.steps(t: Table) -> Vec<Step> {
+    let all: Vec<Step> = []
+    t.placements(mut all)
+    if t.hands[t.to_move().index()][0] == 0 {
+        for p in t.tops() {
+            if p.color != t.to_move() { continue }
+            let kinds = t.kinds(p)
+            let rested = t.rested == .Some(p.at)
+            if kinds.contains(.Pillbug) && !rested { t.throws(p.at, mut all) }
+            if rested { continue }
+            if !t.is_free(p.at) && t.flaw != .Some(.IgnorePins) { continue }
+            let rest = t.lifted(p.at)
+            for bug in kinds {
+                for to in rest.reach(p.at, bug) { all.push(.Shift { from: p.at, to }) }
+            }
+        }
+    }
+    let out: Vec<Step> = []
+    for s in all { if !out.contains(s) { out.push(s) } }
+    if out.len() == 0 { out.push(.Skip) }
+    out
+}
+
+pub fn Table.take(mut t: Table, step: Step) {
+    t.rested = .None
+    match step {
+        .Enter { at, bug } => {
+            let color = t.to_move()
+            t.pieces.push(Piece { at, level: 1, color, bug })
+            t.hands[color.index()][bug.index()] -= 1
+        },
+        .Shift { from, to } => {
+            if t.top(from) is .Some(p) {
+                let rest = t.lifted(from)
+                let level = rest.height(to) + 1
+                rest.pieces.push(Piece { at: to, level, ..p })
+                t.pieces = std.mem.take(mut rest.pieces)
+                t.rested = .Some(to)
+            }
+        },
+        .Skip => {},
+    }
+    t.ply += 1
+}
+
+pub fn Table.is_surrounded(t: Table, color: Color) -> bool {
+    for p in t.pieces {
+        if p.bug != .Queen || p.color != color { continue }
+        let open = [s for s in p.at.around() if t.height(s) == 0]
+        return open.len() == 0
+    }
+    false
+}
+
+/// The result, leaving repeated positions aside.
+pub fn Table.result(t: Table) -> Option<Outcome> {
+    let white = t.is_surrounded(.White)
+    let black = t.is_surrounded(.Black)
+    if white && black { return .Some(.Draw) }
+    if white { return .Some(.Win(.Black)) }
+    if black { return .Some(.Win(.White)) }
+    .None
+}
+
+/// A turn as one number, so lists of them can be sorted and compared.
+pub fn Turn.code(t: Turn) -> u64 {
+    match t {
+        .Pass => 0,
+        .Place { at, bug } => (1 << 20) | (at.index() << 3) | bug.index(),
+        .Move { from, to } => (2 << 20) | (from.index() << 10) | to.index(),
+    }
+}
+
+pub fn sorted_codes(turns: Vec<Turn>) -> Vec<u64> {
+    let out = [t.code() for t in turns]
+    out.sort()
+    out
+}
+
+pub fn Table.codes(t: Table) -> Vec<u64> {
+    let turns = [s.turn() for s in t.steps()]
+    sorted_codes(turns)
+}

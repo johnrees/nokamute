@@ -1,0 +1,14 @@
+/// `blood bench search`: how fast positions are judged. For whole searches, profile the `nokamute` program,
+/// because a benchmark can't provide the clock they need.
+namespace search
+
+priv const MIDDLE_GAME: str =
+    r"Base+MLP;;;wG1;bG1 \wG1;wL /wG1;bB1 \bG1;wA1 /wL;bA1 -bB1;wQ wL\;bQ bA1\;wA1 wQ-;bB1 bG1/;wA1 /wL;bS1 -bA1;wP /wA1;bS2 bB1/;wM wQ-;bL /bS1;wS1 -wP;bG2 bA1/;wA2 wM-;bM bS2-;wA2 \wS1;bM -bS2;wA2 bQ\;bB2 /bL"
+
+pub fn bench_score(mut b: std.perf.Bencher) -> u64 {
+    let g = hive.Game.from_game_string(MIDDLE_GAME) ?? hive.Game.new(hive.BASE_MLP)
+    let e = Evaluator.new(3)
+    let sum: i64 = 0
+    while b.step() { sum = sum.wrapping_add(e.score(g).black_box()) }
+    sum.cast_unsigned()
+}

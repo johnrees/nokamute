@@ -1,0 +1,103 @@
+/// Questions for a person at the terminal.
+namespace nokamute
+
+/// Standard input closed while we were waiting for an answer.
+@derive(Copy)
+pub struct InputClosed {}
+
+pub fn ask(mut input: Lines, prompt: str) -> str needs { std.sys.Stdio } fails { InputClosed } {
+    say(prompt)
+    let .Some(line) = input.next() else { fail InputClosed {} }
+    line
+}
+
+/// Shows the board with `options` numbered and returns the one picked.
+priv fn pick_hex(
+    mut input: Lines, g: hive.Game, prompt: str, options: [hive.Hex],
+) -> Option<hive.Hex> needs { std.sys.Stdio } fails { InputClosed } {
+    say(g.picture(options))
+    let line = ask(mut input, prompt)?
+    let index = std.num.parse_u64(line) catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            say_line("Invalid. Enter a number.")
+            return .None
+        }
+    }
+    if index >= options.len() {
+        say_line("Not one of the options.")
+        return .None
+    }
+    .Some(options[index])
+}
+
+/// Sorted, each once.
+priv fn distinct(move hexes: Vec<hive.Hex>) -> Vec<hive.Hex> {
+    hexes.sort()
+    let out: Vec<hive.Hex> = []
+    for h in hexes {
+        if !out.contains(h) { out.push(h) }
+    }
+    out
+}
+
+/// A movement picked from `turns`, or `.None` to ask again.
+pub fn pick_movement(
+    mut input: Lines, g: hive.Game, turns: [hive.Turn],
+) -> Option<hive.Turn> needs { std.sys.Stdio } fails { InputClosed } {
+    let starts: Vec<hive.Hex> = []
+    for t in turns {
+        if t is .Move { from, .. } { starts.push(from) }
+    }
+    if starts.is_empty() {
+        say_line("No movements available.")
+        return .None
+    }
+    let starts = distinct(move starts)
+    let .Some(start) = pick_hex(mut input, g, "Move which bug? ", starts.view_of())? else { return .None }
+    let ends: Vec<hive.Hex> = []
+    for t in turns {
+        if t is .Move { from, to } && from == start { ends.push(to) }
+    }
+    let ends = distinct(move ends)
+    let .Some(end) = pick_hex(mut input, g, "Move to where? ", ends.view_of())? else { return .None }
+    .Some(.Move { from: start, to: end })
+}
+
+/// A placement picked from `turns`, or `.None` to ask again.
+pub fn pick_placement(
+    mut input: Lines, g: hive.Game, turns: [hive.Turn],
+) -> Option<hive.Turn> needs { std.sys.Stdio } fails { InputClosed } {
+    let places: Vec<hive.Hex> = []
+    let bugs: Vec<hive.Bug> = []
+    for t in turns {
+        if t is .Place { at, bug } {
+            places.push(at)
+            if !bugs.contains(bug) { bugs.push(bug) }
+        }
+    }
+    if places.is_empty() {
+        say_line("No placements available.")
+        return .None
+    }
+    let places = distinct(move places)
+    let .Some(at) = pick_hex(mut input, g, "Place new bug where? ", places.view_of())? else { return .None }
+    let .Some(bug) = pick_bug(mut input, bugs)? else { return .None }
+    .Some(.Place { at, bug })
+}
+
+priv fn pick_bug(mut input: Lines, options: Vec<hive.Bug>) -> Option<hive.Bug> needs { std.sys.Stdio } fails { InputClosed } {
+    for bug in hive.BUGS {
+        if options.contains(bug) { say("${bug.emoji()}:${bug.english_name()}, ") }
+    }
+    say_line("")
+    let line = ask(mut input, "Which bug? ")?
+    let first = if line.is_empty() { 0 } else { line.byte(0) | 32 }
+    for bug in hive.BUGS {
+        if bug.english_name().byte(0) != first { continue }
+        if options.contains(bug) { return .Some(bug) }
+        say_line("Bug not available.")
+        return .None
+    }
+    say_line("Unrecognized bug.")
+    .None
+}

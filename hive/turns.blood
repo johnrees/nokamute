@@ -1,0 +1,337 @@
+/// Every legal turn in a position.
+namespace hive
+
+/// Appends the legal turns to `out`. It's `[.Pass]` when there is nothing else to do.
+///
+/// This doesn't look at the outcome: a finished game still lists turns.
+pub fn Game.turns(g: Game, mut out: Vec<Turn>) {
+    let first = out.len()
+    if g.ply() < 2 {
+        g.push_openings(mut out)
+        return
+    }
+    // Bugs may move once the queen is down.
+    if g.in_hand(g.to_move(), .Queen) == 0 { g.moves(mut out) }
+    g.push_placements(mut out)
+    if out.len() == first { out.push(.Pass) }
+}
+
+/// The first turn of each player. The tournament rule keeps the queen out of it, which avoids some draws.
+priv fn Game.push_openings(g: Game, mut out: Vec<Turn>) {
+    for bug in BUGS {
+        if bug == .Queen || g.in_hand(g.to_move(), bug) == 0 { continue }
+        if g.ply() == 0 {
+            out.push(.Place { at: START, bug })
+        } else {
+            for at in START.neighbors() { out.push(.Place { at, bug }) }
+        }
+    }
+}
+
+/// Bugs enter next to a friend and away from every enemy.
+priv fn Game.push_placements(g: Game, mut out: Vec<Turn>) {
+    let color = g.to_move()
+    // The queen has to be down by each player's fourth turn.
+    let queen_only = g.ply() > 5 && g.in_hand(color, .Queen) > 0
+    let closed = HexSet.new()
+    let enemies = g.tops(color.other())
+    for i in 0..enemies.len() {
+        for k in 0..6 { closed.insert(enemies.at(i).neighbor(k)) }
+    }
+    let friends = g.tops(color)
+    for i in 0..friends.len() {
+        for k in 0..6 {
+            let at = friends.at(i).neighbor(k)
+            if closed.contains(at) { continue }
+            closed.insert(at)
+            if g.is_occupied(at) { continue }
+            for bug in BUGS {
+                if queen_only && bug != .Queen { continue }
+                if g.in_hand(color, bug) > 0 { out.push(.Place { at, bug }) }
+            }
+        }
+    }
+}
+
+priv struct CutSearch {
+    priv order: [u8; 1024]
+    priv next: u8
+    priv cut: HexSet
+}
+
+/// The cells holding the hive together: lifting a lone bug off one would split it.
+///
+/// Tarjan's articulation points in one depth-first walk.
+pub fn Game.pinned(g: Game) -> HexSet {
+    let s = CutSearch { order: [0; 1024], next: 1, cut: HexSet.new() }
+    let c: Color = if g.tops(.White).len() > 0 { .White } else { .Black }
+    if g.tops(c).len() == 0 { return HexSet.new() }
+    let root = g.tops(c).at(0)
+    let _ = g.walk_cuts(mut s, root, root)
+    let CutSearch { cut, .. } = move s
+    cut
+}
+
+/// Returns the lowest number reachable from `at` without going back through `parent`. `order` doubles as the
+/// visited set, since numbering starts at one.
+priv fn Game.walk_cuts(g: Game, mut s: CutSearch, at: Hex, parent: Hex) -> u8 {
+    let order = s.next
+    let low = order
+    s.order[at.index()] = order
+    s.next += 1
+    let children: u64 = 0
+    for i in 0..6 {
+        let n = at.neighbor(i)
+        if n == parent || !g.is_occupied(n) { continue }
+        let seen = s.order[n.index()]
+        if seen != 0 {
+            low = std.num.min(low, seen)
+        } else {
+            let below = g.walk_cuts(mut s, n, at)
+            low = std.num.min(low, below)
+            if below >= order && at != parent { s.cut.insert(at) }
+            children += 1
+        }
+    }
+    if at == parent && children > 1 { s.cut.insert(at) }
+    low
+}
+
+/// Which neighbors of `at` a bug from `origin` can crawl to, as a bit per clockwise position.
+///
+/// A crawl needs exactly one of the two cells beside it filled: none and the bug loses touch with the
+/// hive, both and it can't squeeze through.
+@inline
+pub fn Game.crawls(g: Game, origin: Hex, at: Hex) -> u64 {
+    let filled: u64 = 0
+    for i in 0..6 {
+        let n = at.neighbor(i)
+        if g.is_occupied(n) && n != origin { filled |= 1u64 << i }
+    }
+    let left = (filled << 1) | (filled >> 5)
+    let right = (filled >> 1) | (filled << 5)
+    (left ^ right) & (filled ^ 63) & 63
+}
+
+/// Which neighbors a climber can step to where it starts or lands on top of the hive.
+///
+/// Climbing has gates too: two stacks beside the step that are both taller than either end block it.
+/// https://www.boardgamegeek.com/thread/332467
+priv fn Game.climbs(g: Game, origin: Hex, at: Hex) -> u64 {
+    let from = if origin == at { g.height(at) - 1 } else { g.height(at) }
+    let heights: [u8; 6] = [0; 6]
+    for i in 0..6 { heights[i] = g.height(at.neighbor(i)) }
+    let open: u64 = 0
+    for i in 0..6 {
+        let top = std.num.max(from, heights[i])
+        // On the ground the crawling rules apply instead.
+        if top == 0 { continue }
+        if heights[(i + 1) % 6] > top && heights[(i + 5) % 6] > top { continue }
+        open |= 1u64 << i
+    }
+    open
+}
+
+priv fn push_steps(from: Hex, open: u64, mut out: Vec<Turn>) {
+    for i in 0..6 {
+        if (open >> i) & 1 != 0 { out.push(.Move { from, to: from.neighbor(i) }) }
+    }
+}
+
+/// Grasshoppers jump straight over a line of bugs to the first gap.
+priv fn Game.push_jumps(g: Game, from: Hex, mut out: Vec<Turn>) {
+    for i in 0..6 {
+        let to = from.neighbor(i)
+        if !g.is_occupied(to) { continue }
+        while g.is_occupied(to) { to = to.neighbor(i) }
+        out.push(.Move { from, to })
+    }
+}
+
+/// Spiders crawl exactly three cells without doubling back.
+priv fn Game.push_spider(g: Game, from: Hex, mut out: Vec<Turn>) {
+    let seen = HexSet.new()
+    seen.insert(from)
+    let first = g.crawls(from, from)
+    for i in 0..6 {
+        if (first >> i) & 1 == 0 { continue }
+        let a = from.neighbor(i)
+        let second = g.crawls(from, a)
+        for j in 0..6 {
+            let b = a.neighbor(j)
+            if (second >> j) & 1 == 0 || b == from { continue }
+            let third = g.crawls(from, b)
+            for k in 0..6 {
+                let to = b.neighbor(k)
+                if (third >> k) & 1 == 0 || to == a || seen.contains(to) { continue }
+                seen.insert(to)
+                out.push(.Move { from, to })
+            }
+        }
+    }
+}
+
+/// Ants crawl as far as they like.
+priv fn Game.push_ant(g: Game, from: Hex, mut out: Vec<Turn>) {
+    let seen = HexSet.new()
+    let stack: [Hex; 128] = [from; 128]
+    let len: u64 = 1
+    while len > 0 {
+        len -= 1
+        let at = stack[len]
+        if seen.contains(at) { continue }
+        seen.insert(at)
+        if at != from { out.push(.Move { from, to: at }) }
+        let open = g.crawls(from, at)
+        for i in 0..6 {
+            let n = at.neighbor(i)
+            if (open >> i) & 1 != 0 && !seen.contains(n) {
+                stack[len] = n
+                len += 1
+            }
+        }
+    }
+}
+
+/// Ladybugs take two steps on top of the hive, then one down.
+priv fn Game.push_ladybug(g: Game, from: Hex, mut out: Vec<Turn>) {
+    let crossed = HexSet.new()
+    let landed = HexSet.new()
+    let first = g.climbs(from, from)
+    for i in 0..6 {
+        let a = from.neighbor(i)
+        if (first >> i) & 1 == 0 || !g.is_occupied(a) { continue }
+        let second = g.climbs(from, a)
+        for j in 0..6 {
+            let b = a.neighbor(j)
+            if (second >> j) & 1 == 0 || !g.is_occupied(b) || crossed.contains(b) { continue }
+            crossed.insert(b)
+            let third = g.climbs(from, b)
+            for k in 0..6 {
+                let to = b.neighbor(k)
+                if (third >> k) & 1 == 0 || g.is_occupied(to) || landed.contains(to) { continue }
+                landed.insert(to)
+                out.push(.Move { from, to })
+            }
+        }
+    }
+}
+
+/// A mosquito moves like whatever it touches. On top of the hive it's always a beetle.
+priv fn Game.push_mosquito(g: Game, from: Hex, mut out: Vec<Turn>) {
+    let near: [bool; 8] = [false; 8]
+    for i in 0..6 {
+        let t = g.tile(from.neighbor(i))
+        if t.is_occupied() { near[t.bug().index()] = true }
+    }
+    let first = out.len()
+    if near[Bug.Ant.index()] {
+        g.push_ant(from, mut out)
+    } else {
+        // An ant already reaches everywhere the other crawlers do.
+        if near[Bug.Queen.index()] || near[Bug.Beetle.index()] || near[Bug.Pillbug.index()] {
+            push_steps(from, g.crawls(from, from), mut out)
+        }
+        if near[Bug.Spider.index()] { g.push_spider(from, mut out) }
+    }
+    if near[Bug.Grasshopper.index()] { g.push_jumps(from, mut out) }
+    if near[Bug.Beetle.index()] { push_steps(from, g.climbs(from, from), mut out) }
+    if near[Bug.Ladybug.index()] { g.push_ladybug(from, mut out) }
+
+    let landed = HexSet.new()
+    let i = first
+    while i < out.len() {
+        if out[i] is .Move { to, .. } && !landed.contains(to) {
+            landed.insert(to)
+            i += 1
+        } else {
+            let _ = out.swap_remove(i) ?? .Pass
+        }
+    }
+}
+
+/// Whether the bug at `at` can throw its neighbors: a pillbug, or a mosquito on the ground beside one.
+priv fn Game.can_throw(g: Game, at: Hex) -> bool {
+    let t = g.tile(at)
+    match t.bug() {
+        .Pillbug => true,
+        .Mosquito => {
+            if t.is_stacked() { return false }
+            for i in 0..6 {
+                let n = g.tile(at.neighbor(i))
+                if n.is_occupied() && n.bug() == .Pillbug { return true }
+            }
+            false
+        },
+        .Queen | .Grasshopper | .Spider | .Ant | .Beetle | .Ladybug => false,
+    }
+}
+
+/// A pillbug lifts a lone, free neighbor over itself into an empty cell on its other side.
+priv fn Game.push_throws(g: Game, held: HexSet, at: Hex, mut starts: HexSet, mut out: Vec<Turn>) {
+    // Nothing leaves the pillbug's own cell, so no neighbor counts as the origin.
+    let open = g.climbs(at.neighbor(0).neighbor(0), at)
+    for i in 0..6 {
+        let from = at.neighbor(i)
+        if (open >> i) & 1 == 0 || g.height(from) != 1 || held.contains(from) { continue }
+        for k in 0..6 {
+            let to = at.neighbor(k)
+            if (open >> k) & 1 == 0 || g.is_occupied(to) { continue }
+            starts.insert(from)
+            out.push(.Move { from, to })
+        }
+    }
+}
+
+/// Drops turns after `from` that are already in `out[first..last]`.
+priv fn drop_repeats(mut out: Vec<Turn>, first: u64, last: u64, from: u64) {
+    let i = from
+    while i < out.len() {
+        let repeat = for k in first..last { if out[k] == out[i] { break true } } else { false }
+        if repeat { let _ = out.swap_remove(i) ?? .Pass } else { i += 1 }
+    }
+}
+
+/// Appends every move of a bug already on the board, pillbug throws included.
+pub fn Game.moves(g: Game, mut out: Vec<Turn>) {
+    let held = g.pinned()
+    let moved: Option<Hex> = if g.last_turn() is .Some(.Move { to, .. }) { .Some(to) } else { .None }
+    // A bug the opponent just moved rests for a turn.
+    if moved is .Some(at) { held.insert(at) }
+
+    let first = out.len()
+    let starts = HexSet.new()
+    let mine = g.tops(g.to_move())
+    for i in 0..mine.len() {
+        let at = mine.at(i)
+        if moved == .Some(at) || !g.can_throw(at) { continue }
+        let mark = out.len()
+        g.push_throws(held, at, mut starts, mut out)
+        drop_repeats(mut out, first, mark, mark)
+    }
+    let last_throw = out.len()
+
+    for i in 0..mine.len() {
+        let at = mine.at(i)
+        let t = g.tile(at)
+        let mark = out.len()
+        if t.is_stacked() {
+            push_steps(at, g.climbs(at, at), mut out)
+            continue
+        }
+        if held.contains(at) { continue }
+        match t.bug() {
+            .Queen | .Pillbug => push_steps(at, g.crawls(at, at), mut out),
+            .Grasshopper => g.push_jumps(at, mut out),
+            .Spider => g.push_spider(at, mut out),
+            .Ant => g.push_ant(at, mut out),
+            .Beetle => {
+                push_steps(at, g.crawls(at, at), mut out)
+                push_steps(at, g.climbs(at, at), mut out)
+            },
+            .Mosquito => g.push_mosquito(at, mut out),
+            .Ladybug => g.push_ladybug(at, mut out),
+        }
+        if starts.contains(at) { drop_repeats(mut out, first, last_throw, mark) }
+    }
+}

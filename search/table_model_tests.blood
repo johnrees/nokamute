@@ -1,0 +1,165 @@
+// Every interleaving of a few threads storing into and probing one bucket, one word access at a time.
+//
+// Memory is relaxed: a load may return any write its thread hasn't already seen past, so the two words of
+// an entry can come from different stores even when their loads run back to back. The words, the slot
+// choice and the decoding are the table's own functions. Only the order of the accesses is written again.
+namespace search
+
+/// Two keys that share a bucket.
+priv const KEYS: [u64; 2] = [0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210]
+
+@derive(Copy)
+priv struct Filed { priv key: u64, priv entry: Entry }
+
+/// What the scripts store.
+priv const FILED: [Filed; 4] = [
+    Filed { key: 0x1234_5678_9abc_def0, entry: Entry { value: 11, depth: 3, bound: .Exact, best: .Pass } },
+    Filed { key: 0x1234_5678_9abc_def0, entry: Entry { value: -12, depth: 5, bound: .Upper, best: .Place { at: hive.START, bug: .Ant } } },
+    Filed { key: 0xfedc_ba98_7654_3210, entry: Entry { value: 13, depth: 4, bound: .Lower, best: .Place { at: hive.START, bug: .Spider } } },
+    Filed { key: 0xfedc_ba98_7654_3210, entry: Entry { value: 14, depth: 2, bound: .Exact, best: .Move { from: hive.START, to: hive.START } } },
+]
+
+@derive(Copy, Eq)
+priv enum Op { Store(u64), Probe(u64) }
+
+/// What the second word of an entry holds.
+@derive(Copy, Eq)
+priv enum Check { KeyXorData, KeyAlone }
+
+/// What must never happen.
+@derive(Copy, Eq)
+priv enum Law { Forged, Hit }
+
+/// A thread partway through its script. `held` is what its operation last loaded or chose.
+@derive(Copy, Eq, Hash, Show)
+priv struct Actor { priv op: u64, priv pc: u16, priv held: u64 }
+
+@derive(Eq, Hash, Show)
+priv struct Race {
+    priv mem: verify.WeakMem
+    priv actors: Vec<Actor>
+    /// A probe returned something never stored under its key.
+    priv forged: bool
+    priv hit: bool
+}
+
+/// Thread `actor` takes its next step. If that's a load, it reads version `version`.
+@derive(Copy, Eq, Hash, Show)
+priv struct Access { priv actor: u16, priv version: u32 }
+
+priv struct BucketModel { priv scripts: Vec<Vec<Op>>, priv check: Check, priv law: Law }
+
+priv fn was_stored(key: u64, e: Entry) -> bool {
+    for f in FILED { if f.key == key && same(f.entry, e) { return true } }
+    false
+}
+
+priv fn BucketModel.next_op(m: BucketModel, s: Race, actor: u64) -> Option<Op> {
+    m.scripts[actor].get_cloned(s.actors[actor].op)
+}
+
+/// The word this operation's next step loads, or `.None` when it stores.
+priv fn loaded_word(op: Op, pc: u16) -> Option<u16> {
+    match op {
+        .Store(_) => if pc == 0 { .Some(0) } else { .None },
+        .Probe(_) => .Some(pc),
+    }
+}
+
+impl verify.Model<Race, Access> for BucketModel {
+    fn init(m: Self, mut out: Vec<Race>) {
+        let n = m.scripts.len()
+        out.push(Race {
+            mem: verify.WeakMem.new(n.to_u16(), 4)
+            actors: [Actor { op: 0, pc: 0, held: 0 } for _ in 0..n]
+            forged: false
+            hit: false
+        })
+    }
+
+    fn actions(m: Self, s: Race, mut out: Vec<Access>) {
+        for i in 0..s.actors.len() {
+            let .Some(op) = m.next_op(s, i) else { continue }
+            let actor = i.to_u16()
+            match loaded_word(op, s.actors[i].pc) {
+                .Some(word) => for version in s.mem.read_versions(actor, word, .Relaxed) { out.push(Access { actor, version }) },
+                .None => out.push(Access { actor, version: 0 }),
+            }
+        }
+    }
+
+    fn step(m: Self, s: Race, a: Access) -> Option<Race> {
+        let i = a.actor.to_u64()
+        let op = m.next_op(s, i)?
+        let n = s.clone()
+        let pc = s.actors[i].pc
+        let held = s.actors[i].held
+        let got: u64 = match loaded_word(op, pc) {
+            .Some(word) => n.mem.apply_read(a.actor, word, a.version, .Relaxed),
+            .None => 0,
+        }
+        let done = false
+        match op {
+            .Store(f) => {
+                let data = pack(FILED[f].entry, 0)
+                let key = FILED[f].key
+                match pc {
+                    0 => { held = slot_for(got, 0, FILED[f].entry.depth) },
+                    1 => n.mem.write(a.actor, held.to_u16(), data, .Relaxed),
+                    _ => {
+                        let check = match m.check { .KeyXorData => key ^ data, .KeyAlone => key }
+                        n.mem.write(a.actor, held.to_u16() + 1, check, .Relaxed)
+                        done = true
+                    },
+                }
+            },
+            .Probe(k) => if pc == 0 || pc == 2 { held = got } else {
+                let key = KEYS[k]
+                let found: Option<Entry> = match m.check {
+                    .KeyXorData => read(key, held, got),
+                    .KeyAlone => if got == key { unpack(held) } else { .None },
+                }
+                if found is .Some(e) {
+                    n.hit = true
+                    n.forged = n.forged || !was_stored(key, e)
+                }
+                done = found is .Some(_) || pc == 3
+            },
+        }
+        n.actors[i] = if done { Actor { op: s.actors[i].op + 1, pc: 0, held: 0 } } else { Actor { op: s.actors[i].op, pc: pc + 1, held } }
+        .Some(n)
+    }
+
+    fn check(m: Self, s: Race, mut broken: Vec<verify.FailureId>) {
+        let bad = match m.law { .Forged => s.forged, .Hit => s.hit }
+        if bad { broken.push(verify.FailureId.invariant("probe", .Custom("law"))) }
+    }
+}
+
+priv fn race(move scripts: Vec<Vec<Op>>, check: Check, law: Law) -> verify.Proof<Access> {
+    verify.spec<BucketModel, Race, Access>(BucketModel { scripts, check, law })
+        .try_explore(.{ name: "bucket", max_states: .Some(400_000) }).verdict
+}
+
+priv fn holds(move scripts: Vec<Vec<Op>>) -> bool {
+    // Without a hit in reach the proof would say nothing.
+    race(scripts.clone(), .KeyXorData, .Hit) is .Violated { .. } && race(scripts, .KeyXorData, .Forged) is .Proved { .. }
+}
+
+test "two writers of one key never give a reader a mix" {
+    assert holds([[.Store(0)], [.Store(1)], [.Probe(0), .Probe(0)]])
+}
+
+test "writers of two keys in one bucket never give a reader a mix" {
+    assert holds([[.Store(0)], [.Store(2)], [.Probe(0), .Probe(1)]])
+}
+
+test "threads that both store and probe never see a mix" {
+    assert holds([[.Store(1), .Probe(1)], [.Store(3), .Probe(0)]])
+    assert holds([[.Store(3), .Store(0)], [.Store(2), .Probe(0)], [.Probe(1)]])
+}
+
+test "without the key mixed into the data a torn read gets through" {
+    let proof = race([[.Store(0)], [.Store(2)], [.Probe(0)]], .KeyAlone, .Forged)
+    verify.breaks("key alone", proof, op: .Some("probe"), kind: .Some(.Custom("law"))).assert_caught()
+}

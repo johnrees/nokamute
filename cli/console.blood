@@ -1,0 +1,55 @@
+/// The terminal: whole lines in, text out.
+namespace nokamute
+
+/// Splits standard input into lines.
+pub struct Lines {
+    priv buffer: std.bytes.Bytes
+    /// Where the next line starts.
+    priv at: u64
+}
+
+pub fn Lines.new() -> Lines { Lines { buffer: std.bytes.Bytes.new(), at: 0 } }
+
+/// The next line without its ending, or `.None` once the input is closed or unreadable.
+pub fn Lines.next(mut l: Lines) -> Option<str> needs { std.sys.Stdio } {
+    let searched = l.at
+    loop {
+        let bytes = l.buffer.view_of()
+        for i in searched..bytes.len() {
+            if bytes[i] == '\n' {
+                let line = text(bytes[l.at..i])
+                l.at = i + 1
+                return .Some(move line)
+            }
+        }
+        // Only the unfinished line is worth keeping.
+        if l.at > 0 {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(bytes[l.at..bytes.len()])
+            l.buffer = move rest
+            l.at = 0
+        }
+        searched = l.buffer.len()
+        let got = std.sys.Stdio.read_in(mut l.buffer) catch { std.sys.IoError { .. } => 0 }
+        if got == 0 { break }
+    }
+    if l.buffer.is_empty() { return .None }
+    let line = text(l.buffer.view_of())
+    l.buffer.clear()
+    .Some(move line)
+}
+
+priv fn text(bytes: [u8]) -> str {
+    let end = bytes.len()
+    if end > 0 && bytes[end - 1] == '\r' { end -= 1 }
+    std.sys.decode_utf8_lossy(bytes[0..end].to_vec())
+}
+
+/// Writes `s` to standard output at once. A reader that has gone away ends the program's output
+/// quietly: there is nobody left to tell.
+pub fn say(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s).view_of()) ?? ()
+}
+
+/// `say`, with a newline.
+pub fn say_line(s: str) needs { std.sys.Stdio } { say("$s\n") }

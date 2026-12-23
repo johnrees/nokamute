@@ -1,0 +1,313 @@
+/// The search below the root: principal variation search over a transposition table.
+namespace search
+
+/// The time ran out. The position and the search's buffers are left as they were at that point.
+@derive(Copy)
+pub struct Stopped {}
+
+/// Tells every thread of a search when to give up.
+pub struct Stop {
+    /// A reading of `std.sys.Clock.now`.
+    priv deadline: Option<u64>
+    priv fired: std.sync.Atomic<bool>
+}
+
+pub fn Stop.new(deadline: Option<u64>) -> Stop { Stop { deadline, fired: std.sync.Atomic.new(false) } }
+
+pub fn Stop.fire(s: Stop) { s.fired.store(true, .Relaxed) }
+
+@inline
+pub fn Stop.has_fired(s: Stop) -> bool { s.fired.load(.Relaxed) }
+
+/// Looks at the clock, unless there's no time limit.
+@cold
+pub fn Stop.check_clock(s: Stop) needs { std.sys.Clock } {
+    if s.deadline is .Some(at) && std.sys.Clock.now() >= at { s.fire() }
+}
+
+/// Nodes between looks at the clock: well under a millisecond's worth natively and a few in WebAssembly,
+/// where each look is a call into JavaScript.
+priv const CLOCK_EVERY: u64 = 256
+
+/// How far the depth drops to see whether a position holds up even after passing.
+priv const PASS_REDUCTION: u8 = 3
+
+/// The range of values still worth telling apart. Anything at or below `alpha` or at or above `beta`
+/// is as good as those.
+@derive(Copy)
+pub struct Window { pub alpha: i64, pub beta: i64 }
+
+pub const FULL: Window = Window { alpha: -WIN, beta: WIN }
+
+/// Values this close to a win or a loss are proven ones, counted down by how many turns away they are.
+priv const PROVEN: i64 = WIN - 100
+
+pub fn is_proven(value: i64) -> bool { value.abs() > PROVEN }
+
+/// Moves a proven result one step closer to zero, so that quicker wins and slower losses score better.
+@inline
+pub fn one_turn_later(value: i64) -> i64 {
+    if value > PROVEN { value - 1 } else if value < -PROVEN { value + 1 } else { value }
+}
+
+/// What a search that began with `window` learned from its best `value`.
+@inline
+pub fn Bound.of(value: i64, window: Window) -> Bound {
+    if value <= window.alpha { .Upper } else if value >= window.beta { .Lower } else { .Exact }
+}
+
+/// The value of a finished game to `c`.
+pub fn final_value(o: hive.Outcome, c: hive.Color) -> i64 {
+    match o {
+        .Win(winner) => if winner == c { WIN } else { -WIN },
+        .Draw => 0,
+    }
+}
+
+/// What the table says about a node before searching it.
+@derive(Copy)
+pub struct Lookup {
+    /// Set if the table settles the node.
+    pub answer: Option<i64>
+    pub best: Option<hive.Turn>
+    /// The window, narrowed by what's known.
+    pub window: Window
+}
+
+@inline
+pub fn Table.look_up(t: Table, key: u64, depth: u8, window: Window) -> Lookup {
+    let .Some(e) = t.probe(key) else { return Lookup { answer: .None, best: .None, window } }
+    let best: Option<hive.Turn> = .Some(e.best)
+    if e.depth < depth { return Lookup { answer: .None, best, window } }
+    let narrowed = match e.bound {
+        .Exact => return Lookup { answer: .Some(e.value), best, window },
+        .Lower => Window { alpha: std.num.max(window.alpha, e.value), beta: window.beta },
+        .Upper => Window { alpha: window.alpha, beta: std.num.min(window.beta, e.value) },
+    }
+    let is_settled = narrowed.alpha >= narrowed.beta
+    Lookup { answer: if is_settled { .Some(e.value) } else { .None }, best, window: narrowed }
+}
+
+/// One thread's working memory, kept between searches.
+pub struct Searcher {
+    pub replies: Replies
+    /// Nodes visited in the last `search_root`.
+    pub nodes: u64
+    priv eval: Evaluator
+    priv null_move_pruning: bool
+    /// How many noisy turns to follow past the last ply.
+    priv noisy_depth: u8
+    priv until_clock: u64
+    /// The turns of every ply on the way to the current node, one ply after the other, and their ranks.
+    priv turns: Vec<hive.Turn>
+    priv ranks: Vec<u64>
+}
+
+pub fn Searcher.new(options: Options) -> Searcher {
+    Searcher {
+        replies: Replies.new()
+        nodes: 0
+        eval: Evaluator.new(options.aggression)
+        null_move_pruning: options.null_move_pruning
+        noisy_depth: if options.quiet_search { 2 } else { 0 }
+        until_clock: CLOCK_EVERY
+        turns: []
+        ranks: []
+    }
+}
+
+/// Gets ready for the next search. What was learned in the last one still counts, but less.
+pub fn Searcher.begin(mut s: Searcher) { s.replies.fade() }
+
+@inline
+priv fn Searcher.tick(mut s: Searcher, stop: Stop) needs { std.sys.Clock } fails { Stopped } {
+    s.until_clock -= 1
+    if s.until_clock == 0 {
+        s.until_clock = CLOCK_EVERY
+        stop.check_clock()
+    }
+    if stop.has_fired() { fail Stopped {} }
+}
+
+/// The value of `g` to the player to move, looking `depth` turns ahead.
+///
+/// Only values inside the window are exact. `g` comes back unchanged unless this fails.
+pub fn Searcher.negamax(mut s: Searcher, t: Table, stop: Stop, mut g: hive.Game, depth: u8, window: Window) -> i64
+needs { std.sys.Clock } fails { Stopped } {
+    s.tick(stop)?
+    s.nodes += 1
+    if depth == 0 { return s.settle(stop, mut g, s.noisy_depth, window)? }
+
+    // Before the table, which can't tell a third visit from the first.
+    if g.outcome() is .Some(o) { return final_value(o, g.to_move()) }
+    let key = g.position_key()
+    let known = t.look_up(key, depth, window)
+    if known.answer is .Some(value) { return one_turn_later(value) }
+    let Window { alpha, beta } = known.window
+    if s.holds_after_passing(t, stop, mut g, depth, beta)? { return beta }
+    t.enter(key, depth)
+    defer t.leave(key)
+
+    let first = s.turns.len()
+    g.turns(mut s.turns)
+    let end = s.turns.len()
+    let previous = g.last_turn() ?? .Pass
+    s.replies.rank(s.turns.view_of()[first..end], previous, known.best, mut s.ranks)
+
+    let best = -WIN
+    let best_turn = s.turns[first]
+    // After a turn that raised alpha, the rest only have to be shown to be no better.
+    let expect_worse = false
+    let tried: u64 = 0
+    while tried < s.turns.len() - first {
+        let at = first + ranked_index(next_rank(mut s.ranks, first, tried))
+        let turn = s.turns[at]
+        tried += 1
+        // Another thread may be on it already. Then it can wait once, behind the rest. Not the first turn,
+        // though: that one sets alpha for all the others, so every thread helps with it.
+        if tried > 1 && at < end && is_taken(t, mut g, turn, depth) {
+            s.ranks.push(last_rank(s.turns.len() - first))
+            s.turns.push(turn)
+            continue
+        }
+        let value = s.value_of(turn, t, stop, mut g, depth, Window { alpha, beta }, expect_worse)?
+        if value > best {
+            best = value
+            best_turn = turn
+        }
+        if value > alpha {
+            alpha = value
+            expect_worse = true
+        }
+        if alpha >= beta {
+            s.replies.record(previous, turn)
+            break
+        }
+    }
+    s.turns.truncate(first)
+    s.ranks.truncate(first)
+    t.store(key, Entry { value: best, depth, bound: Bound.of(best, known.window), best: best_turn })
+    one_turn_later(best)
+}
+
+/// The value of taking `turn` with `depth` turns to go, itself included.
+///
+/// If it's expected to be no better than `alpha`, a cheap yes-or-no search checks that first.
+pub fn Searcher.value_of(
+    mut s: Searcher, turn: hive.Turn, t: Table, stop: Stop, mut g: hive.Game, depth: u8, window: Window, expect_worse: bool,
+) -> i64 needs { std.sys.Clock } fails { Stopped } {
+    let Window { alpha, beta } = window
+    g.apply(turn)
+    let floor = alpha
+    if expect_worse {
+        let value = -s.negamax(t, stop, mut g, depth - 1, Window { alpha: -alpha - 1, beta: -alpha })?
+        if value <= alpha || value >= beta {
+            let _ = g.undo() ?? .Pass
+            return value
+        }
+        floor = value
+    }
+    let value = -s.negamax(t, stop, mut g, depth - 1, Window { alpha: -beta, beta: -floor })?
+    let _ = g.undo() ?? .Pass
+    value
+}
+
+/// Whether another thread is already on the position after `turn`. Then it's better left for last, when the
+/// table may well have its value. A node with one turn left to look ahead is too small to bother.
+priv fn is_taken(t: Table, mut g: hive.Game, turn: hive.Turn, depth: u8) -> bool {
+    if depth < 2 { return false }
+    g.apply(turn)
+    let taken = t.is_busy(g.position_key(), depth - 1)
+    let _ = g.undo() ?? .Pass
+    taken
+}
+
+/// Turns a node picks one at a time before it sorts the rest.
+priv const PICKED: u64 = 3
+
+/// The lowest rank from `first` on, after the `tried` ones already moved to the front. Most nodes stop
+/// after a turn or two, so sorting waits until that hasn't happened.
+@inline
+priv fn next_rank(mut ranks: Vec<u64>, first: u64, tried: u64) -> u64 {
+    let from = first + tried
+    if tried < PICKED {
+        let lowest = from
+        for i in from + 1..ranks.len() {
+            if ranks[i] < ranks[lowest] { lowest = i }
+        }
+        ranks.swap(from, lowest)
+    } else if tried == PICKED {
+        let end = ranks.len()
+        std.slice.sort_u64(mut ranks.slice_mut(from, end))
+    }
+    ranks[from]
+}
+
+/// Whether the player to move is doing so well that even passing keeps them at `beta`.
+pub fn Searcher.holds_after_passing(mut s: Searcher, t: Table, stop: Stop, mut g: hive.Game, depth: u8, beta: i64) -> bool
+needs { std.sys.Clock } fails { Stopped } {
+    if !s.null_move_pruning || depth <= PASS_REDUCTION || s.eval.score(g) < beta { return false }
+    g.apply(.Pass)
+    let value = -s.negamax(t, stop, mut g, depth - PASS_REDUCTION, Window { alpha: -beta, beta: -beta + 1 })?
+    let _ = g.undo() ?? .Pass
+    value >= beta
+}
+
+/// The value of a position on the last ply, after playing out any noisy turns.
+priv fn Searcher.settle(mut s: Searcher, stop: Stop, mut g: hive.Game, depth: u8, window: Window) -> i64
+needs { std.sys.Clock } fails { Stopped } {
+    if g.outcome() is .Some(o) { return final_value(o, g.to_move()) }
+    // Nobody has to take a noisy turn, so stopping here is always an option.
+    let best = s.eval.score(g)
+    if depth == 0 || best >= window.beta { return best }
+    let alpha = std.num.max(window.alpha, best)
+    let first = s.turns.len()
+    noisy_turns(g, mut s.turns)
+    let end = s.turns.len()
+    for i in first..end {
+        s.tick(stop)?
+        g.apply(s.turns[i])
+        let value = -s.settle(stop, mut g, depth - 1, Window { alpha: -window.beta, beta: -alpha })?
+        let _ = g.undo() ?? .Pass
+        best = std.num.max(best, value)
+        alpha = std.num.max(alpha, value)
+        if alpha >= window.beta { break }
+    }
+    s.turns.truncate(first)
+    best
+}
+
+/// A turn at the root, with what the last pass made of it.
+@derive(Copy)
+pub struct RootTurn { pub turn: hive.Turn, pub value: i64 }
+
+/// Searches every root turn `depth` deep and sorts them, best first. Returns the best value.
+///
+/// Afterwards `s.nodes` says how many nodes that took. If this fails, the order means nothing.
+pub fn Searcher.search_root(
+    mut s: Searcher, t: Table, stop: Stop, mut g: hive.Game, mut roots: Vec<RootTurn>, depth: u8, window: Window,
+) -> i64 needs { std.sys.Clock } fails { Stopped } {
+    s.nodes = 0
+    s.turns.clear()
+    s.ranks.clear()
+    let alpha = window.alpha
+    for i in 0..roots.len() {
+        if alpha >= window.beta {
+            // Never looked at, so after everything that was.
+            roots[i].value = -WIN - 1
+            continue
+        }
+        let value = s.value_of(roots[i].turn, t, stop, mut g, depth, Window { alpha, beta: window.beta }, i > 0)?
+        roots[i].value = value
+        alpha = std.num.max(alpha, value)
+    }
+    rank_roots(mut roots, t, g, depth, window)
+}
+
+/// Sorts the root turns by value, equal ones staying in order, and files the best one.
+pub fn rank_roots(mut roots: Vec<RootTurn>, t: Table, g: hive.Game, depth: u8, window: Window) -> i64 {
+    roots.sort_by { a, b => b.value.cmp(a.value) }
+    let RootTurn { turn: best, value } = roots[0]
+    t.store(g.position_key(), Entry { value, depth, bound: Bound.of(value, window), best })
+    value
+}
