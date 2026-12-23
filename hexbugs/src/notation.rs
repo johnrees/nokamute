@@ -268,7 +268,7 @@ impl GameState {
             return Err(err());
         }
         if self.turn_history.is_empty() {
-            if tokens.len() != 1 {
+            if tokens.len() != 1 || color != self.to_move() || bug_num != 1 {
                 return Err(err());
             }
             return Ok(Turn::Place(START_HEX, bug));
@@ -386,5 +386,15 @@ mod tests {
             }
             game.undo_count(depth).unwrap();
         }
+    }
+
+    #[test]
+    fn test_first_turn_names_the_piece_played() {
+        let game = GameState::from_game_type("Base").unwrap();
+        for piece in ["bA1", "wA2", "bA9", "bQ"] {
+            assert!(game.from_move_string(piece).is_err(), "{piece}");
+        }
+        assert!(game.from_move_string("wA1").is_ok());
+        assert!(game.from_move_string("wQ").is_ok());
     }
 }
