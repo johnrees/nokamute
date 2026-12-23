@@ -110,6 +110,7 @@ pub fn Evaluator.score(e: Evaluator, g: hive.Game) -> i64 {
     let pinned = g.pinned()
     let room: [i64; 2] = [0, 0]
     let rescuer: [bool; 2] = [false, false]
+    let threatened: [bool; 2] = [false, false]
     for color in [hive.Color.White, hive.Color.Black] {
         let queen = queen_cell(g, color)
         let target = queen_cell(g, color.other())
@@ -132,7 +133,7 @@ pub fn Evaluator.score(e: Evaluator, g: hive.Game) -> i64 {
                 // It's there to stay, so its mobility is worth nothing and the crowding a little extra.
                 worth = 0
                 room[color.other().index()] -= crowding * 12 / 10
-                if role.throws && can_throw(g, target, at, false) { room[color.other().index()] = -crowding }
+                if role.throws && can_throw(g, target, at, false) { threatened[color.other().index()] = true }
             }
             if stuck { continue }
             worth *= 2
@@ -147,6 +148,7 @@ pub fn Evaluator.score(e: Evaluator, g: hive.Game) -> i64 {
 
     let spare = [has_spare_rescuer(g, .White), has_spare_rescuer(g, .Black)]
     score += e.aggression * 40 * lead(rescuer, me) + e.aggression * 20 * lead(spare, me)
+    score -= crowding * lead(threatened, me)
     score + room[me.index()] - room[me.other().index()]
 }
 

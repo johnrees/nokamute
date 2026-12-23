@@ -96,6 +96,14 @@ test "bugs can be placed beside friends only" {
     assert [is_placeable(g, h, .Black) for h in at] == [false, false, false]
 }
 
+test "a throw counts on top of how crowded the queen is, but only once" {
+    // White's pillbug and mosquito can both throw the black queen somewhere cramped.
+    let g = hive.Game.from_game_string(
+        r"Base+MP;;;wP;bA1 -wP;wM wP-;bQ /bA1;wQ wM/;bQ /wP;wA1 wM-;bQ wP\;wA1 bQ-;bA1 \wP",
+    )?
+    assert Evaluator.new(3).score(g) == 141
+}
+
 test "every way of searching finds the plain negamax value" {
     provide { std.sys.Clock.Fixed, Alone } {
         verify.property(seed: 7, trials: 24) { mut t =>
