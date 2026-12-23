@@ -132,6 +132,22 @@ test "a third visit is a draw even if the table knows the position" {
     }
 }
 
+test "a result below what the table promised is filed as an upper bound" {
+    provide { std.sys.Clock.Fixed } {
+        let t = Table.new(1)
+        let s = Searcher.new(Options {})
+        let g = queen_in_a_corner()
+        let value = s.negamax(t, Stop.new(.None), mut g, 1, FULL)?
+        // A deeper search promised more, so nothing up to that was looked at closely.
+        t.store(g.position_key(), Entry { value: value + 50, depth: 2, bound: .Lower, best: .Pass })
+        t.advance()
+        let _ = s.negamax(t, Stop.new(.None), mut g, 1, Window { alpha: value - 10, beta: value + 100 })?
+        let .Some(e) = t.probe(g.position_key()) else { assert false
+            return }
+        assert e.depth == 1 && e.bound == .Upper
+    }
+}
+
 test "the same seed and position give the same search" {
     provide { std.sys.Clock.Fixed, Alone } {
         let g = hive.Game.from_game_string("Base+MLP;;;wS1;bG1 wS1-;wQ -wS1;bQ bG1-")?

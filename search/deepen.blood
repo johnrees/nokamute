@@ -120,7 +120,7 @@ priv fn search_around(
 ) -> Option<Finding> {
     // The first pass is what makes the guess any good.
     if margin is .Some(m) && m > 0 && depth > 1 {
-        let window = Window { alpha: std.num.max(guess - m, -WIN), beta: std.num.min(guess + m, WIN) }
+        let window = Window { alpha: std.num.max(guess.saturating_sub(m), -WIN), beta: std.num.min(guess.saturating_add(m), WIN) }
         let p = pass(mut roots, depth, window)
         nodes += p.nodes
         let value = p.value?

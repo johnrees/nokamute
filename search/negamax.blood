@@ -186,7 +186,7 @@ needs { std.sys.Clock } fails { Stopped } {
     }
     s.turns.truncate(first)
     s.ranks.truncate(first)
-    t.store(key, Entry { value: best, depth, bound: Bound.of(best, Window { alpha: window.alpha, beta }), best: best_turn })
+    t.store(key, Entry { value: best, depth, bound: Bound.of(best, known.window), best: best_turn })
     one_turn_later(best)
 }
 
