@@ -35,3 +35,9 @@ test "repetition draws after three visits, however long the cycle" {
     let stacked = r"Base+MLP;InProgress;Black[99];wP;bB1 \wP;wG1 wP-;bA1 -bB1;wL /wP;bP /bA1;wQ wP\;bQ -bA1;wQ \wG1;bG1 /bP;wL \bB1;bB2 bP\;wQ bA1\;bL -bQ;wL bB1/;wQ bL\;wG1 /wP"
     assert Game.from_game_string(stacked)?.state() == .InProgress
 }
+
+test "the first turn has to name White's first piece of its kind" {
+    let g = Game.new(BASE)
+    for piece in ["bA1", "wA2", "bA9", "bQ"] { assert (try g.parse_move(piece)) is .Err(_) }
+    for piece in ["wA1", "wQ"] { assert (try g.parse_move(piece)) is .Ok(_) }
+}

@@ -130,7 +130,8 @@ priv fn Game.read_move(g: Game, s: str) -> Option<Turn> {
     if mover.side.is_some() { return .None }
     // The first bug has nothing to be placed beside.
     if g.ply() == 0 {
-        return if space == s.len() { .Some(.Place { at: START, bug: mover.bug }) } else { .None }
+        let playable = space == s.len() && mover.color == g.to_move() && mover.number == 1
+        return if playable { .Some(.Place { at: START, bug: mover.bug }) } else { .None }
     }
     if space == s.len() { return .None }
     let rest: view str = s[space + 1..s.len()]
