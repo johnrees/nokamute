@@ -80,6 +80,8 @@ impl UhpEngine for NokamuteEngine {
     fn best_move(&mut self, game: &GameState, limit: BestMoveLimit) -> Turn {
         match limit {
             BestMoveLimit::Depth(depth) => self.strategy.set_max_depth(depth),
+            // Minimax takes zero to mean no time limit at all.
+            BestMoveLimit::Time(dur) if dur.is_zero() => self.strategy.set_max_depth(1),
             BestMoveLimit::Time(dur) => self.strategy.set_timeout(dur),
             BestMoveLimit::DepthOrTime(depth, dur) => {
                 self.strategy.set_depth_or_timeout(depth, dur)
@@ -293,6 +295,15 @@ mod tests {
         server.command(input);
         let buf = server.swap_output(Cursor::new(Vec::new()));
         String::from_utf8(buf.into_inner()).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn bestmove_with_no_time_still_returns() {
+        let mut server = test_server();
+        command(&mut server, "newgame Base");
+        for limit in ["time 00:00:00", "seconds 0"] {
+            assert!(command(&mut server, &format!("bestmove {limit}")).starts_with('w'));
+        }
     }
 
     #[test]
