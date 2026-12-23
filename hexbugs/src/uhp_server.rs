@@ -92,7 +92,6 @@ impl<E: UhpEngine, W: Write> UhpServer<E, W> {
     }
 
     fn best_move(&mut self, args: &str) -> Result<()> {
-        self.pv_dirty = false;
         let game = self.game.as_ref().ok_or(UhpError::GameNotStarted)?;
         if game.get_winner().is_some() {
             return Err(UhpError::EngineError("the game is already over".to_string()));
@@ -126,6 +125,7 @@ impl<E: UhpEngine, W: Write> UhpServer<E, W> {
             return Err(arg_error());
         };
         let m = self.engine.best_move(game, limit);
+        self.pv_dirty = false;
         writeln!(self.output, "{}", game.to_move_string(m))?;
         Ok(())
     }
@@ -320,6 +320,14 @@ mod tests {
         assert_eq!(Some(Duration::from_secs(60)), parse_seconds("60"));
         assert_eq!(None, parse_seconds("01:23:45"));
         assert_eq!(None, parse_seconds("2e1"));
+    }
+
+    #[test]
+    fn refused_bestmove_does_not_revive_an_old_pv() {
+        let mut server = test_server();
+        command(&mut server, "newgame Base");
+        assert!(command(&mut server, "bestmove depth 0").contains("err"));
+        assert!(command(&mut server, "pv").contains("game changed"));
     }
 
     #[test]
