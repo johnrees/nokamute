@@ -17,9 +17,10 @@ For a graphical interface to play against nokamute, you can use [MzingaViewer](h
 
 ## Build ##
 
-Nokamute is written in [Blood](https://github.com/anomalyco/blood) (0.0.19), which also needs Clang 16 or newer:
+Nokamute is written in [Blood](https://github.com/anomalyco/blood) (0.0.19), which also needs Clang (Apple's, or 20 and newer on Linux):
 
 ```sh
+blood pkg fetch                                   # once, for the test library
 blood test                                        # run the tests
 blood build nokamute.main --lto thin -o nokamute  # the native executable
 sh wasm/build.sh                                  # the web package, in wasm/pkg
