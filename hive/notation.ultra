@@ -1,0 +1,402 @@
+# UHP notation: game types, move strings, game strings and game states.
+# https://github.com/jonthysell/Mzinga/wiki/UniversalHiveProtocol
+#
+# Writers append to `bytes`. Readers take text as a pointer and a length, and those that can refuse it append
+# the reply that says why, without ending the line.
+
+use ./hex
+use ./game
+use ./turns
+
+# The second field of a game string.
+enum State { NotStarted, InProgress, Draw, WhiteWins, BlackWins }
+
+const STATE_NAMES = ["NotStarted", "InProgress", "Draw", "WhiteWins", "BlackWins"]
+const COLOR_NAMES = ["White", "Black"]
+# The mark that names a cell by the bug beside it, for each direction from that bug. It goes before the
+# bug's name for the western cells (directions 0, 4 and 5) and after it for the eastern ones.
+const _MARKS = ["\\", "/", "-", "\\", "/", "-"]
+
+io game_state (g: @ptr(Game)) -> State
+  if g.ply == 0
+    return State.NotStarted
+  end
+  return match g.outcome() Outcome
+    Open => State.InProgress
+    Draw => State.Draw
+    WhiteWins => State.WhiteWins
+    BlackWins => State.BlackWins
+  end
+end
+
+# The index of the first `c` in the text, or its length.
+io find_byte (p: ptr, n: i64, c: i64) -> i64
+  i = mem_find_u8(p, n, c)
+  return if i < 0 then n else i end
+end
+
+# `word` has to be a literal: only those are sure to end in a zero byte.
+io text_is (p: ptr, n: i64, word: ptr) -> b1
+  return str_eq(p, n, word, str_len(word))
+end
+
+# `err Name("text")`, with the text escaped.
+io push_error (out: bytes, name: ptr, p: ptr, n: i64)
+  bytes_push(out, "err ")
+  bytes_push_slice(out, name, str_len(name))
+  bytes_push(out, "(\"")
+  for i in 0..n
+    c = ptr_read_u8(p, i)
+    match c
+      '"' | '\\' =>
+        bytes_push_u8(out, '\\')
+        bytes_push_u8(out, c)
+      '\t' => bytes_push(out, "\\t")
+      '\n' => bytes_push(out, "\\n")
+      '\r' => bytes_push(out, "\\r")
+      0 => bytes_push(out, "\\0")
+      _ =>
+        if c < 32 || c == 127
+          bytes_push(out, "\\u{")
+          if c >= 16
+            bytes_push_u8(out, ptr_read_u8("0123456789abcdef", c >> 4))
+          end
+          bytes_push_u8(out, ptr_read_u8("0123456789abcdef", c & 15))
+          bytes_push_u8(out, '}')
+        else
+          bytes_push_u8(out, c)
+        end
+    end
+  end
+  bytes_push(out, "\")")
+end
+
+# The expansions of a game type such as `Base+MLP`, or -1. Anything after a second `+` is ignored.
+io read_game_type (p: ptr, n: i64) -> i64
+  if n < 4 || !str_eq(p, 4, "Base", 4) || (n > 4 && ptr_read_u8(p, 4) != '+')
+    return -1
+  end
+  expansions = 0
+  for i in 5..n
+    match ptr_read_u8(p, i)
+      'M' => expansions |= MOSQUITO
+      'L' => expansions |= LADYBUG
+      'P' => expansions |= PILLBUG
+      '+' => return expansions
+      _ => return -1
+    end
+  end
+  return expansions
+end
+
+io push_game_type (out: bytes, expansions: i64)
+  bytes_push(out, "Base")
+  if expansions != 0
+    bytes_push_u8(out, '+')
+  end
+  for i in 0..3
+    if bit(expansions, i)
+      bytes_push_u8(out, ptr_read_u8("MLP", i))
+    end
+  end
+end
+
+# A bug as written, such as `wB2`, `-bQ` or `wA1/`, packed as color, kind << 1, digit << 4 and, when there is
+# a mark, the direction it points in plus one << 8. -1 if the text isn't a bug.
+io _read_piece (p: ptr, n: i64) -> i64
+  if n == 0
+    return -1
+  end
+  from = 0
+  to = n
+  side = match ptr_read_u8(p, 0)
+    '\\' => 0
+    '-' => 5
+    '/' => 4
+    _ => -1
+  end
+  if side >= 0
+    from = 1
+  else
+    side = match ptr_read_u8(p, n - 1)
+      '/' => 1
+      '-' => 2
+      '\\' => 3
+      _ => -1
+    end
+    if side >= 0
+      to -= 1
+    end
+  end
+  if to - from < 2
+    return -1
+  end
+  color = match ptr_read_u8(p, from)
+    'w' => Color.White
+    'b' => Color.Black
+    _ => -1
+  end
+  # Either case names a bug.
+  letter = ptr_read_u8(p, from + 1) | 32
+  bug = -1
+  for b in 0..BUGS
+    if letter == ptr_read_u8("qgsabmlp", b)
+      bug = b
+    end
+  end
+  if color < 0 || bug < 0
+    return -1
+  end
+  # Bugs a player has several of are numbered, and whatever follows the digit is ignored.
+  number = 1
+  if FULL_HAND[bug] > 1
+    if to - from < 3
+      return -1
+    end
+    number = ptr_read_u8(p, from + 2) - '0'
+    if number < 0 || number > 9
+      return -1
+    end
+  elif to - from > 2
+    return -1
+  end
+  return color | bug << 1 | number << 4 | (side + 1) << 8
+end
+
+# The cell a bug is on, covered or not, or -1.
+io _find (g: @ptr(Game), piece: i64) -> i64
+  color = piece & 1
+  number = piece >> 4 & 15
+  if number < 1 || number > 3
+    return -1
+  end
+  tile = color << 5 | (piece >> 1 & 7) << 2 | number
+  for i in 0..g.top_count[color]
+    at = g.top(color, i)
+    if g.tiles[at] == tile
+      return at
+    end
+  end
+  for i in 0..g.buried_count
+    if (g.buried[i] & 63) == tile
+      return g.buried[i] >> 6
+    end
+  end
+  return -1
+end
+
+# The number the next `bug` placed by the player to move will carry.
+io _next_number (g: @ptr(Game), bug: i64) -> i64
+  return FULL_HAND[bug] - g.in_hand(g.to_move(), bug) + 1
+end
+
+# Reads a move string, or returns `NO_TURN`. The turn is what the text says, which the rules may not allow.
+io read_move (g: @ptr(Game), p: ptr, n: i64) -> i64
+  if text_is(p, n, "pass")
+    return PASS
+  end
+  space = find_byte(p, n, ' ')
+  mover = _read_piece(p, space)
+  if mover < 0 || mover >> 8 != 0
+    return NO_TURN
+  end
+  bug = mover >> 1 & 7
+  # The first bug has nothing to be placed beside.
+  if g.ply == 0
+    first = space == n && (mover & 1) == Color.White && (mover >> 4 & 15) == 1
+    return if first then place(bug, START) else NO_TURN end
+  end
+  if space == n
+    return NO_TURN
+  end
+  rest = p + space + 1
+  len = n - space - 1
+  if find_byte(rest, len, ' ') != len
+    return NO_TURN
+  end
+  near = _read_piece(rest, len)
+  if near < 0
+    return NO_TURN
+  end
+  to = g._find(near)
+  if to < 0
+    return NO_TURN
+  end
+  if near >> 8 != 0
+    to = neighbor(to, (near >> 8) - 1)
+  end
+  from = g._find(mover)
+  if from >= 0
+    return move(from, to)
+  end
+  # Not on the board, so it has to be the next one out of the hand.
+  if (mover & 1) != g.to_move() || (mover >> 4 & 15) != g._next_number(bug)
+    return NO_TURN
+  end
+  return place(bug, to)
+end
+
+io _push_name (out: bytes, color: i64, bug: i64, number: i64)
+  bytes_push_u8(out, ptr_read_u8("wb", color))
+  bytes_push_u8(out, ptr_read_u8("QGSABMLP", bug))
+  if FULL_HAND[bug] > 1
+    bytes_push_i64(out, number)
+  end
+end
+
+# The name of the bug on top of an occupied cell.
+io _push_top_name (g: @ptr(Game), at: i64, out: bytes)
+  t = g.tiles[at]
+  _push_name(out, tile_color(t), tile_bug(t), tile_number(t))
+end
+
+# Names the cell by the bug there or beside it. The first turn has none.
+io _push_destination (g: @ptr(Game), at: i64, out: bytes)
+  if g.ply == 0
+    return 0
+  end
+  bytes_push_u8(out, ' ')
+  if g.tiles[at] != 0
+    g._push_top_name(at, out)
+    return 0
+  end
+  for i in 0..6
+    n = neighbor(at, i)
+    if g.tiles[n] != 0
+      side = (i + 3) % 6
+      west = side == 0 || side >= 4
+      if west
+        bytes_push(out, _MARKS[side])
+      end
+      g._push_top_name(n, out)
+      if !west
+        bytes_push(out, _MARKS[side])
+      end
+      return 0
+    end
+  end
+  bytes_push(out, "??")
+end
+
+# Appends the move string for a turn taken from this position.
+io push_move (g: @ptr(Game), turn: i64, out: bytes)
+  match kind(turn) Kind
+    Place =>
+      bug = target(turn)
+      _push_name(out, g.to_move(), bug, g._next_number(bug))
+      g._push_destination(origin(turn), out)
+    Move =>
+      if g.tiles[origin(turn)] == 0
+        bytes_push(out, "??")
+      else
+        g._push_top_name(origin(turn), out)
+        g._push_destination(target(turn), out)
+      end
+    Pass => bytes_push(out, "pass")
+    None => 0
+  end
+end
+
+# Appends the legal turns as move strings joined by `;`, and nothing once the game is over. `list` is working
+# memory.
+io push_valid_moves (g: @ptr(Game), out: bytes, list: vec)
+  if g.outcome() != Outcome.Open
+    return 0
+  end
+  first = list.len
+  g.list_turns(list)
+  for i in first..list.len
+    if i > first
+      bytes_push_u8(out, ';')
+    end
+    g.push_move(list[i], out)
+  end
+  vec_trunc(list, first)
+end
+
+# Appends the game string: type, state, whose turn it is such as `White[3]`, then every move. A move is named
+# from the board it was made on, so this takes them all back and plays them again.
+io push_game_string (g: @ptr(Game), out: bytes)
+  push_game_type(out, g.expansions)
+  bytes_push_u8(out, ';')
+  bytes_push(out, STATE_NAMES[g.game_state()])
+  bytes_push_u8(out, ';')
+  bytes_push(out, COLOR_NAMES[g.to_move()])
+  bytes_push_u8(out, '[')
+  bytes_push_i64(out, g.ply / 2 + 1)
+  bytes_push_u8(out, ']')
+  n = g.ply
+  while g.ply > 0
+    g.undo()
+  end
+  for i in 0..n
+    turn = g.turns[i]
+    bytes_push_u8(out, ';')
+    g.push_move(turn, out)
+    g.apply(turn)
+  end
+end
+
+# Takes a turn if the rules allow it, and says whether it did. Nothing is allowed once the game is over or
+# `MAX_PLY` turns long. `list` is working memory.
+io play (g: @ptr(Game), turn: i64, list: vec) -> b1
+  if g.ply >= MAX_PLY || g.outcome() != Outcome.Open
+    return 0
+  end
+  first = list.len
+  g.list_turns(list)
+  legal = 0
+  for i in first..list.len
+    if list[i] == turn
+      legal = 1
+    end
+  end
+  vec_trunc(list, first)
+  if legal
+    g.apply(turn)
+  end
+  return legal
+end
+
+# Reads a move string and takes the turn if the rules allow it.
+io play_move (g: @ptr(Game), p: ptr, n: i64, list: vec, out: bytes) -> b1
+  turn = g.read_move(p, n)
+  if turn == NO_TURN
+    bytes_push(out, "invalidmove ")
+    bytes_push_slice(out, p, n)
+    return 0
+  end
+  if !g.play(turn, list)
+    bytes_push(out, "invalidmove That is not a valid move")
+    return 0
+  end
+  return 1
+end
+
+# Replaces the game with the one in a game string or a bare game type, and says whether it could. The state
+# and turn fields aren't checked against the moves. A refused string can leave the game half read.
+io read_game (g: @ptr(Game), p: ptr, n: i64, list: vec, out: bytes) -> b1
+  len = find_byte(p, n, ';')
+  expansions = read_game_type(p, len)
+  if expansions < 0
+    push_error(out, "InvalidGameType", p, len)
+    return 0
+  end
+  g.reset(expansions)
+  fields = 1
+  at = len + 1
+  while at <= n
+    len = find_byte(p + at, n - at, ';')
+    fields += 1
+    # The moves come after the state and whose turn it is.
+    if fields > 3 && !g.play_move(p + at, len, list, out)
+      return 0
+    end
+    at += len + 1
+  end
+  if fields == 2
+    push_error(out, "InvalidGameString", p, n)
+    return 0
+  end
+  return 1
+end

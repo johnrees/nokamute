@@ -1,0 +1,517 @@
+# Drives another UHP engine as a child process.
+
+use ../hive/game
+use ../hive/notation
+
+# Lines from a file descriptor, without their endings.
+struct Reader
+  fd: i64
+  chunk: ptr
+  # Input read but not yet split into lines starts at `at`.
+  data: bytes
+  spare: bytes
+  at: i64
+  line: bytes
+  ended: i64
+end
+
+io new_reader (fd: i64) -> Reader
+  r = alloc Reader
+  r.fd = fd
+  r.chunk = buf_alloc(4096)
+  r.data = bytes_new(8192)
+  r.spare = bytes_new(8192)
+  r.line = bytes_new(8192)
+  return r
+end
+
+# Puts the next line in `r.line`, or returns 0, and sets `r.ended`, once the input has ended.
+io read_line (r: Reader) -> b1
+  bytes_clear(r.line)
+  end_of_line = mem_find_u8(r.data[r.at..], '\n')
+  while end_of_line < 0
+    # Only the unfinished line is worth keeping.
+    if r.at > 0
+      bytes_clear(r.spare)
+      bytes_push(r.spare, r.data[r.at..])
+      old = r.data
+      r.data = r.spare
+      r.spare = old
+      r.at = 0
+    end
+    n = io_read(r.fd, r.chunk, 4096)
+    if n <= 0
+      break
+    end
+    bytes_push(r.data, r.chunk, n)
+    end_of_line = mem_find_u8(r.data, '\n')
+  end
+  if end_of_line < 0 && r.at == r.data.len
+    r.ended = 1
+    return 0
+  end
+  stop = if end_of_line < 0 then r.data.len else r.at + end_of_line end
+  bytes_push(r.line, r.data[r.at..stop])
+  r.at = if end_of_line < 0 then stop else stop + 1 end
+  if r.line.len > 0 && r.line[r.line.len - 1] == '\r'
+    vec_trunc(r.line, r.line.len - 1)
+  end
+  return 1
+end
+
+# Why the last exchange with an engine failed.
+enum Fault { None, CantRun, Closed, Refused, BadReply }
+
+# A running engine and our copy of its game. Every call that talks to it returns 0 when it fails, leaving
+# the reason in `fault` and a message in `why`.
+struct Client
+  input: i64
+  output: Reader
+  pid: i64
+  name: bytes
+  capabilities: bytes
+  # The position as far as the moves we've been able to follow.
+  game: @ptr(Game)
+  fault: Fault
+  why: bytes
+  # The command being sent, the lines of the last reply, and its last line, which for most commands is all
+  # of it.
+  command: bytes
+  reply: bytes
+  answer: bytes
+  # Working memory.
+  list: vec
+  scratch: bytes
+end
+
+io _text (out: bytes, s: ptr)
+  bytes_push(out, s, str_len(s))
+end
+
+# Appends `word` quoted for the shell.
+io _quote (out: bytes, word: bytes)
+  _text(out, "'")
+  for i in 0..word.len
+    if word[i] == '\''
+      _text(out, "'\\''")
+    else
+      bytes_push_u8(out, word[i])
+    end
+  end
+  _text(out, "' ")
+end
+
+# Starts `argv` in the background between two named pipes, and prints its pid and their directory. Opening
+# a pipe waits for us, so the subshell first lets go of our output, which would otherwise stay open meanwhile
+# (some shells keep a spare copy of whatever a command redirects).
+#
+# A second job kills the engine once we're gone. Background jobs ignore Ctrl-C, and an engine that's hung or
+# deep in a search doesn't notice that we've closed its input.
+io _script (argv: Vec<bytes>) -> bytes
+  s = bytes_new(512)
+  _text(s, "p=$(command -v ")
+  _quote(s, argv[0])
+  _text(s, ") && [ -x \"$p\" ] || exit 1\n")
+  _text(s, "d=$(mktemp -d) || exit 1\nmkfifo \"$d/i\" \"$d/o\" || exit 1\n")
+  _text(s, "( exec ")
+  for i in 0..argv.len
+    _quote(s, argv[i])
+  end
+  _text(s, "<\"$d/i\" >\"$d/o\" ) >/dev/null &\ne=$!\n")
+  _text(s, "( while kill -0 $PPID && kill -0 $e; do sleep 1; done; kill -9 $e ) >/dev/null 2>&1 &\n")
+  _text(s, "echo \"$e $d\"\n")
+  return s
+end
+
+# Always returns 0, for the caller to pass on.
+io _fail (c: Client, fault: Fault, why: ptr) -> b1
+  c.fault = fault
+  bytes_clear(c.why)
+  _text(c.why, why)
+  return 0
+end
+
+io _cant_run (c: Client, program: bytes) -> Client
+  c._fail(Fault.CantRun, "can't run ")
+  bytes_push(c.why, program)
+  return c
+end
+
+# Opens our ends of the pipes and removes them, so that nothing is left behind however we exit. We keep a
+# reading end of the engine's input too: writing to an engine that died then fails quietly instead of
+# killing us with SIGPIPE.
+io _attach (c: Client, dir: bytes) -> b1
+  to = bytes_new(256)
+  bytes_push(to, dir)
+  _text(to, "/i")
+  from = bytes_new(256)
+  bytes_push(from, dir)
+  _text(from, "/o")
+  # Read and write, then read only.
+  c.input = fd_open(to, 2)
+  c.output = new_reader(fd_open(from, 0))
+  path_remove(to)
+  path_remove(from)
+  path_remove(dir)
+  return c.input >= 0 && c.output.fd >= 0
+end
+
+# Runs one program and reads its greeting. `fault` says whether that worked; `hang_up` either way.
+io connect (argv: Vec<bytes>) -> Client
+  c = alloc Client
+  c.input = -1
+  c.name = bytes_new(64)
+  c.capabilities = bytes_new(64)
+  c.game = new_game(BASE)
+  c.why = bytes_new(256)
+  c.command = bytes_new(4096)
+  c.reply = bytes_new(8192)
+  c.answer = bytes_new(8192)
+  c.list = vec_new(1024)
+  c.scratch = bytes_new(256)
+  out = bytes_new(256)
+  script = _script(argv)
+  status = proc_exec(script, out)
+  space = mem_find_u8(out, ' ')
+  end_of_line = mem_find_u8(out, '\n')
+  if status != 0 || space < 0 || end_of_line < space
+    return c._cant_run(argv[0])
+  end
+  c.pid = parse_i64(out[0..space])
+  dir = bytes_new(256)
+  bytes_push(dir, out[(space + 1)..end_of_line])
+  if !c._attach(dir)
+    return c._cant_run(argv[0])
+  end
+  _text(c.name, "somebot")
+  if c._read_reply()
+    first = mem_find_u8(c.reply, '\n')
+    end_of_first = if first < 0 then c.reply.len else first end
+    if end_of_first >= 3 && mem_eq(bytes_ptr(c.reply), "id ", 3)
+      bytes_clear(c.name)
+      bytes_push(c.name, c.reply[3..end_of_first])
+    end
+    if first >= 0
+      bytes_push(c.capabilities, c.reply[(first + 1)..])
+    end
+  end
+  return c
+end
+
+# Closes the pipes and kills the engine.
+io hang_up (c: Client)
+  if c.input >= 0
+    io_close(c.input)
+    io_close(c.output.fd)
+    c.input = -1
+    kill = bytes_new(64)
+    _text(kill, "kill -9 ")
+    bytes_push_i64(kill, c.pid)
+    _text(kill, " 2>/dev/null")
+    proc_exec(kill, 0)
+  end
+end
+
+io _starts_line (line: bytes, prefix: ptr) -> b1
+  n = str_len(prefix)
+  return line.len >= n && mem_eq(bytes_ptr(line), prefix, n)
+end
+
+# Everything up to the next `ok`.
+io _read_reply (c: Client) -> b1
+  bytes_clear(c.reply)
+  bytes_clear(c.answer)
+  refused = 0
+  while 1
+    if !c.output.read_line()
+      return c._fail(Fault.Closed, "the engine stopped answering")
+    end
+    line = c.output.line
+    if line.len == 2 && mem_eq(bytes_ptr(line), "ok", 2)
+      break
+    end
+    if _starts_line(line, "err") || _starts_line(line, "invalidmove")
+      refused = 1
+    end
+    if c.reply.len > 0
+      bytes_push_u8(c.reply, '\n')
+    end
+    bytes_push(c.reply, line)
+    bytes_clear(c.answer)
+    bytes_push(c.answer, line)
+  end
+  if refused
+    c._fail(Fault.Refused, "")
+    bytes_push(c.why, c.reply)
+    return 0
+  end
+  c.fault = Fault.None
+  return 1
+end
+
+# Sends one command, `verb` followed by `rest`, and reads the reply.
+io ask (c: Client, verb: ptr, rest: bytes) -> b1
+  bytes_clear(c.command)
+  _text(c.command, verb)
+  bytes_push(c.command, rest)
+  bytes_push_u8(c.command, '\n')
+  if io_write(c.input, c.command) != c.command.len
+    return c._fail(Fault.Closed, "the engine stopped answering")
+  end
+  return c._read_reply()
+end
+
+# Copies field `index` of the `;`-separated `text` into `out`, and says whether there was one.
+io copy_field (out: bytes, text: bytes, index: i64) -> b1
+  bytes_clear(out)
+  from = 0
+  for i in 0..index
+    end_of_field = mem_find_u8(text[from..], ';')
+    if end_of_field < 0
+      return 0
+    end
+    from += end_of_field + 1
+  end
+  len = mem_find_u8(text[from..], ';')
+  bytes_push(out, text[from..(if len < 0 then text.len else from + len end)])
+  return 1
+end
+
+# Whether the engine claims every expansion that this game type or game string needs.
+io supports (c: Client, game_string: bytes) -> b1
+  len = find_byte(bytes_ptr(game_string), game_string.len, ';')
+  if len < 5 || !mem_eq(bytes_ptr(game_string), "Base+", 5)
+    return 1
+  end
+  for i in 5..len
+    if mem_find_u8(c.capabilities, game_string[i]) < 0
+      return 0
+    end
+  end
+  return 1
+end
+
+io _bad_reply (c: Client, before: ptr, text: bytes, after: ptr) -> b1
+  c._fail(Fault.BadReply, "unexpected reply from the engine: ")
+  _text(c.why, before)
+  bytes_push(c.why, text)
+  _text(c.why, after)
+  return 0
+end
+
+# Starts a game from a game type or game string.
+io start_game (c: Client, game_string: bytes) -> b1
+  if !c.ask("newgame ", game_string)
+    return 0
+  end
+  bytes_clear(c.scratch)
+  if !c.game.read_game(bytes_ptr(game_string), game_string.len, c.list, c.scratch)
+    return c._bad_reply("it accepted the game '", game_string, "'")
+  end
+  return 1
+end
+
+# Plays a move string as written. The engine may accept what we can't follow: its reply is what gets judged.
+io play_text (c: Client, text: bytes) -> b1
+  if !c.ask("play ", text)
+    return 0
+  end
+  bytes_clear(c.scratch)
+  c.game.play_move(bytes_ptr(text), text.len, c.list, c.scratch)
+  return 1
+end
+
+# Plays a legal turn, and leaves the state field of the engine's game string in `c.scratch`.
+io play_turn (c: Client, turn: i64) -> b1
+  bytes_clear(c.scratch)
+  c.game.push_move(turn, c.scratch)
+  if !c.ask("play ", c.scratch)
+    return 0
+  end
+  c.game.apply(turn)
+  if !copy_field(c.scratch, c.answer, 1)
+    return c._bad_reply("", c.answer, "")
+  end
+  return 1
+end
+
+io take_back (c: Client, count: i64) -> b1
+  bytes_clear(c.scratch)
+  bytes_push_i64(c.scratch, count)
+  if !c.ask("undo ", c.scratch)
+    return 0
+  end
+  for i in 0..count
+    c.game.undo()
+  end
+  return 1
+end
+
+io valid_moves (c: Client) -> b1
+  bytes_clear(c.scratch)
+  return c.ask("validmoves", c.scratch)
+end
+
+io _read_turn (c: Client, text: bytes, from: i64, to: i64) -> i64
+  turn = c.game.read_move(bytes_ptr(text) + from, to - from)
+  if turn == NO_TURN
+    bytes_clear(c.scratch)
+    bytes_push(c.scratch, text[from..to])
+    c._bad_reply("", c.scratch, "")
+  end
+  return turn
+end
+
+# Appends the engine's legal turns to `turns`.
+io valid_turns (c: Client, turns: vec) -> b1
+  if !c.valid_moves()
+    return 0
+  end
+  from = 0
+  while from <= c.answer.len
+    len = find_byte(bytes_ptr(c.answer) + from, c.answer.len - from, ';')
+    turn = c._read_turn(c.answer, from, from + len)
+    if turn == NO_TURN
+      return 0
+    end
+    vec_push(turns, turn)
+    from += len + 1
+  end
+  return 1
+end
+
+# `hh:mm:ss`.
+io _push_clock (out: bytes, ns: i64)
+  seconds = max(ns / 1000000000, 0)
+  for i in 0..3
+    part = if i == 0 then seconds / 3600 elif i == 1 then seconds / 60 % 60 else seconds % 60 end
+    if i > 0
+      _text(out, ":")
+    end
+    if part < 10
+      _text(out, "0")
+    end
+    bytes_push_i64(out, part)
+  end
+end
+
+# The engine's choice to `depth`, or within `ns` when `depth` is zero. It isn't checked against the rules.
+# `NO_TURN` when there is none to be had.
+io choose_turn (c: Client, depth: i64, ns: i64) -> i64
+  bytes_clear(c.scratch)
+  if depth > 0
+    bytes_push_i64(c.scratch, depth)
+  else
+    _push_clock(c.scratch, ns)
+  end
+  if !c.ask(if depth > 0 then "bestmove depth " else "bestmove time " end, c.scratch)
+    return NO_TURN
+  end
+  return c._read_turn(c.answer, 0, c.answer.len)
+end
+
+# How two lists of move strings differ once the strings are read as turns. Each list is joined by `;`.
+struct MoveDifference
+  missing: bytes
+  extra: bytes
+  invalid_expected: bytes
+  invalid_actual: bytes
+  # How many moves each side listed.
+  expected: i64
+  actual: i64
+end
+
+io no_difference (d: MoveDifference) -> b1
+  return d.missing.len == 0 && d.extra.len == 0 && d.invalid_expected.len == 0 && d.invalid_actual.len == 0
+end
+
+io _append_move (list: bytes, moves: bytes, from: i64, to: i64)
+  if list.len > 0
+    bytes_push_u8(list, ';')
+  end
+  bytes_push(list, moves[from..to])
+end
+
+# The turn that `moves[from..to]` means, or `NO_TURN` if it can't be one.
+io _listed_turn (g: @ptr(Game), moves: bytes, from: i64, to: i64, name: bytes) -> i64
+  text = bytes_ptr(moves) + from
+  n = to - from
+  turn = g.read_move(text, n)
+  # A pillbug can throw either color, but the bug named has to be the one on top.
+  if turn != NO_TURN && kind(turn) == Kind.Move
+    bytes_clear(name)
+    g.push_move(turn, name)
+    word = find_byte(text, n, ' ')
+    if !str_eq(text, word, bytes_ptr(name), find_byte(bytes_ptr(name), name.len, ' '))
+      return NO_TURN
+    end
+  end
+  return turn
+end
+
+# Different reference pieces can describe the same move, so this compares turns. Both lists are joined by
+# `;`, and blank entries are ignored.
+io move_difference (g: @ptr(Game), expected: bytes, actual: bytes) -> MoveDifference
+  d = alloc MoveDifference
+  d.missing = bytes_new(256)
+  d.extra = bytes_new(256)
+  d.invalid_expected = bytes_new(256)
+  d.invalid_actual = bytes_new(256)
+  name = bytes_new(32)
+  # The engine's turns not yet matched, with where each was written.
+  turns = vec_new(256)
+  spans = vec_new(512)
+  for side in 0..2
+    moves = if side == 0 then actual else expected end
+    at = 0
+    while at <= moves.len
+      stop = at + find_byte(bytes_ptr(moves) + at, moves.len - at, ';')
+      from = at
+      to = stop
+      at = stop + 1
+      while from < to && moves[from] == ' '
+        from += 1
+      end
+      while to > from && moves[to - 1] == ' '
+        to -= 1
+      end
+      if from == to
+        continue
+      end
+      turn = g._listed_turn(moves, from, to, name)
+      if side == 0
+        d.actual += 1
+        if turn == NO_TURN
+          _append_move(d.invalid_actual, moves, from, to)
+        else
+          vec_push(turns, turn)
+          vec_push(spans, from)
+          vec_push(spans, to)
+        end
+      else
+        d.expected += 1
+        if turn == NO_TURN
+          _append_move(d.invalid_expected, moves, from, to)
+          continue
+        end
+        found = -1
+        for i in 0..turns.len
+          if turns[i] == turn && found < 0
+            found = i
+          end
+        end
+        if found < 0
+          _append_move(d.missing, moves, from, to)
+        else
+          turns[found] = NO_TURN
+        end
+      end
+    end
+  end
+  for i in 0..turns.len
+    if turns[i] != NO_TURN
+      _append_move(d.extra, actual, spans[2 * i], spans[2 * i + 1])
+    end
+  end
+  return d
+end

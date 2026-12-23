@@ -1,0 +1,108 @@
+# The board as text for a terminal: staggered rows of emoji, with White's bugs in reverse video.
+
+use ./hex
+use ./game
+
+const BUG_EMOJI = ["🐝", "🦗", "🕷", "🐜", "🪲", "🦟", "🐞", "💊"]
+const BUG_NAMES = ["queen", "grasshopper", "spider", "ant", "beetle", "mosquito", "ladybug", "pillbug"]
+const _ESCAPE = 27
+
+# The empty line just before the occupied ones (`step` 1) or just after them (`step` 31), out of 32 rows or
+# columns that wrap, one bit each.
+io _edge (used: i64, step: i64) -> i64
+  for i in 0..32
+    if !bit(used, i) && bit(used, (i + step) % 32)
+      return i
+    end
+  end
+  return 0
+end
+
+io _push_bug (out: bytes, color: i64, bug: i64)
+  if color == Color.White
+    bytes_push_u8(out, _ESCAPE)
+    bytes_push(out, "[7m")
+  end
+  bytes_push(out, BUG_EMOJI[bug])
+  if color == Color.White
+    bytes_push_u8(out, _ESCAPE)
+    bytes_push(out, "[0m")
+  end
+end
+
+io _push_hand (g: @ptr(Game), color: i64, out: bytes)
+  for bug in 0..BUGS
+    count = g.in_hand(color, bug)
+    if count != 0
+      bytes_push_u8(out, if count > 1 then '0' + count else ' ' end)
+      _push_bug(out, color, bug)
+      bytes_push_u8(out, ' ')
+    end
+  end
+end
+
+# An empty cell, as wide as an emoji, is a full-width full stop.
+io _push_free (out: bytes, count: i64)
+  for _ in 0..count
+    bytes_push(out, "．")
+  end
+end
+
+# Appends the board with both hands beside it. Each cell in `marks` shows its position in that list instead.
+io push_picture (g: @ptr(Game), marks: vec, out: bytes)
+  rows = 0
+  cols = 0
+  for at in 0..1024
+    if g.tiles[at] != 0
+      rows |= 1 << at / 32
+      cols |= 1 << at % 32
+    end
+  end
+  # With nothing on the board, show the middle.
+  if rows == 0
+    rows = 1 << START / 32
+    cols = 1 << START % 32
+  end
+  top = _edge(rows, 1)
+  height = (_edge(rows, 31) - top + 32) % 32
+  left = _edge(cols, 1)
+  width = (_edge(cols, 31) - left + 32) % 32
+  for n in 0..height + 1
+    # Indent so that the hex rows stagger.
+    indent = height - n
+    if indent % 2 == 1
+      bytes_push_u8(out, ' ')
+    end
+    _push_free(out, indent / 2)
+    for k in 0..width + 1
+      at = (top + n) % 32 * 32 + (left + k) % 32
+      mark = -1
+      for i in 0..marks.len
+        if marks[i] == at && mark < 0
+          mark = i
+        end
+      end
+      if mark >= 0
+        # Two columns, like the emoji it replaces.
+        if mark < 10
+          bytes_push_u8(out, ' ')
+        end
+        bytes_push_i64(out, mark)
+      elif g.tiles[at] != 0
+        _push_bug(out, tile_color(g.tiles[at]), tile_bug(g.tiles[at]))
+      else
+        _push_free(out, 1)
+      end
+    end
+    # Pad the other side so that the picture stays rectangular.
+    _push_free(out, n / 2)
+    # The hands go beside the second and third rows.
+    if n == 1
+      bytes_push_u8(out, ' ')
+      g._push_hand(Color.White, out)
+    elif n == 2
+      g._push_hand(Color.Black, out)
+    end
+    bytes_push_u8(out, '\n')
+  end
+end

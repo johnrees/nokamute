@@ -9,11 +9,13 @@ jobs:
     steps:
     - uses: actions/checkout@v4
     - uses: oven-sh/setup-bun@v2
-    - run: sh .github/install-blood.sh
+    - run: sudo apt-get update -qq && sudo apt-get install -y -qq binaryen
+    - run: sh .github/install-ultra.sh
 
-    - run: blood check
-    - run: blood lint hive search uhp cli wasm
-    - run: blood test
+    - name: Check
+      # A file at a time: checking a directory mistakes one file's locals for another's registers.
+      run: for file in cli/main.ultra wasm/main.ultra */*_test.ultra; do ultra check "$file"; done
+    - run: ultra test hive search uhp cli
 
     - name: Build Release
       run: sh .github/release.sh

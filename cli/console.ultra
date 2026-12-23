@@ -1,0 +1,122 @@
+# The terminal: text out, whole lines in, and what more than one command shows or reads.
+
+use ../hive/game
+use ../hive/notation
+use ../hive/print
+use ../search/engine
+use ../uhp/client
+
+io put (out: bytes, s: ptr)
+  bytes_push(out, s, str_len(s))
+end
+
+# Writes `out` to standard output and empties it.
+io emit (out: bytes)
+  io_write(1, out)
+  bytes_clear(out)
+end
+
+io starts (text: bytes, prefix: ptr) -> b1
+  n = str_len(prefix)
+  return text.len >= n && mem_eq(bytes_ptr(text), prefix, n)
+end
+
+# Appends `text`, padded on the left to `width` characters.
+io put_padded (out: bytes, text: bytes, width: i64)
+  chars = 0
+  for i in 0..text.len
+    # UTF-8 continuation bytes don't take a column.
+    chars += (text[i] & 0xc0) != 0x80
+  end
+  for i in chars..width
+    put(out, " ")
+  end
+  bytes_push(out, text)
+end
+
+# A number with one decimal, given in tenths.
+io put_tenths (out: bytes, tenths: i64)
+  bytes_push_i64(out, tenths / 10)
+  put(out, ".")
+  bytes_push_i64(out, tenths % 10)
+end
+
+# A duration with one decimal, in the largest unit that leaves it at least 1.
+io put_time (out: bytes, ns: i64)
+  unit = if ns >= 1000000000 then 1000000000 elif ns >= 1000000 then 1000000 elif ns >= 1000 then 1000 else 1 end
+  put_tenths(out, (ns * 10 + unit / 2) / unit)
+  put(out, if unit == 1000000000 then "s" elif unit == 1000000 then "ms" elif unit == 1000 then "µs" else "ns" end)
+end
+
+# The next line a person types after `prompt`, in `input.line`, or 0 once standard input has closed.
+io ask_line (input: Reader, prompt: ptr) -> b1
+  io_write(1, prompt, str_len(prompt))
+  return input.read_line()
+end
+
+# `text[..end]` as a number up to `max`, or -1.
+io parse_number (text: bytes, end: i64, max: i64) -> i64
+  n = 0
+  for i in 0..end
+    d = text[i] - '0'
+    if d < 0 || d > 9 || n > (max - d) / 10
+      return -1
+    end
+    n = n * 10 + d
+  end
+  return if end > 0 then n else -1 end
+end
+
+# `nokamute: ` and a message, on standard error.
+io complain (before: ptr, detail: bytes, after: ptr)
+  out = bytes_new(128)
+  put(out, "nokamute: ")
+  put(out, before)
+  bytes_push(out, detail)
+  put(out, after)
+  put(out, "\n")
+  io_write_err(out)
+end
+
+# Replaces `g` with the game in a game string or game type, and says whether it could. A refused string can
+# leave the game half read.
+io load_game (g: @ptr(Game), text: bytes) -> b1
+  return g.read_game(bytes_ptr(text), text.len, vec_new(1024), bytes_new(256))
+end
+
+io put_picture (out: bytes, g: @ptr(Game))
+  g.push_picture(vec_new(1), out)
+end
+
+# The moves of a game, `;` between them.
+io put_game_log (out: bytes, g: @ptr(Game))
+  whole = bytes_new(4096)
+  g.push_game_string(whole)
+  from = 0
+  for field in 0..3
+    end_of_field = mem_find_u8(whole[from..], ';')
+    if end_of_field < 0
+      return 0
+    end
+    from += end_of_field + 1
+  end
+  bytes_push(out, whole[from..])
+end
+
+# What the last search did, for `--verbose`.
+io put_report (out: bytes, e: Engine, g: @ptr(Game))
+  for i in 0..e.steps.len
+    step = e.steps[i]
+    put(out, "depth ")
+    bytes_push_i64(out, step.depth)
+    put(out, ": ")
+    g.push_move(step.best, out)
+    put(out, " value ")
+    bytes_push_i64(out, step.value)
+    put(out, ", ")
+    bytes_push_i64(out, step.nodes)
+    put(out, " nodes in ")
+    put_time(out, step.ns)
+    put(out, "\n")
+  end
+end

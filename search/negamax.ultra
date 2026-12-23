@@ -1,0 +1,325 @@
+# The search below the root: principal variation search over a transposition table.
+
+use ../hive/game
+use ../hive/turns
+use ./eval
+use ./table
+
+# The deepest a search will go. Only a nearly finished game gets anywhere near it.
+const MAX_DEPTH = 99
+# How far the depth drops to see whether a position holds up even after passing.
+const _PASS_REDUCTION = 3
+# How many noisy turns a quiet search follows past the last ply.
+const _NOISY_DEPTH = 2
+# Values this close to a win or a loss are proven ones, counted down by how many turns away they are.
+const _PROVEN = WIN - 100
+
+fn is_proven (value: i64) -> b1
+  return abs(value) > _PROVEN
+end
+
+# Moves a proven result one step closer to zero, so that quicker wins and slower losses score better.
+fn one_turn_later (value: i64) -> i64
+  return value - (value > _PROVEN) + (value < -_PROVEN)
+end
+
+# The value of a finished game to a player.
+io final_value (o: Outcome, color: 0..1) -> i64
+  return match o
+    WhiteWins => if color == Color.White then WIN else -WIN end
+    BlackWins => if color == Color.Black then WIN else -WIN end
+    Draw | Open => 0
+  end
+end
+
+# Tells every thread of a search when to give up.
+struct Stop
+  # A reading of `clock_ns`.
+  deadline: i64
+  fired: i64
+end
+
+io fire (stop: Stop)
+  atomic_store_i64(stop, offsetof(Stop, fired), 1)
+end
+
+io has_fired (stop: Stop) -> b1
+  if clock_ns() >= stop.deadline
+    stop.fire()
+  end
+  return atomic_load_i64(stop, offsetof(Stop, fired))
+end
+
+# How often each turn proved too good to allow elsewhere in the tree. One slot per player and turn, with the
+# high bits of the cells dropped: a clash only costs a bad guess.
+const _SLOTS = 1 << 15
+
+@repr(C)
+struct Refutals
+  scores: [u32; _SLOTS]
+end
+
+fn _slot (color: 0..1, turn: i64) -> i64
+  return color << 14 | (turn >> 12 & 127) << 7 | turn >> 2 & 127
+end
+
+# One thread's working memory, kept between searches.
+struct Searcher
+  board: @ptr(Game)
+  refutals: @ptr(Refutals)
+  table: Table
+  stop: Stop
+  # Whether this thread has noticed that it should stop. From then on values mean nothing, and the board and
+  # the list are left as they were.
+  stopped: i64
+  # Nodes visited since `begin`.
+  nodes: i64
+  # The turns of every ply on the way to the current node, one ply after the other.
+  list: vec
+  roots: vec
+  aggression: i64
+  null_move_pruning: i64
+  noisy_depth: i64
+end
+
+io new_searcher (table: Table, stop: Stop) -> Searcher
+  s = alloc Searcher
+  s.board = buf_alloc(sizeof(Game))
+  s.refutals = buf_alloc(sizeof(Refutals))
+  s.table = table
+  s.stop = stop
+  s.list = vec_new(4096)
+  s.roots = vec_new(512)
+  return s
+end
+
+# Gets ready to search from `g`. What was learned in the last search still counts, but less.
+io begin (s: Searcher, g: @ptr(Game), aggression: i64, null_move_pruning: i64, quiet_search: i64)
+  s.aggression = min(max(aggression, 1), 5)
+  s.null_move_pruning = null_move_pruning
+  s.noisy_depth = if quiet_search then _NOISY_DEPTH else 0 end
+  s.board.copy_game(g)
+  s.stopped = 0
+  s.nodes = 0
+  for i in 0.._SLOTS
+    s.refutals.scores[i] >>= 3
+  end
+  vec_clear(s.list)
+  vec_clear(s.roots)
+  s.board.list_turns(s.roots)
+end
+
+# Counts a node and says whether to give up. Looking at the clock every time would be slow, above all in
+# WebAssembly, where it's a call into JavaScript.
+io _visit (s: Searcher) -> b1
+  s.nodes += 1
+  if (s.nodes & 255) == 0
+    s.stopped |= s.stop.has_fired()
+  end
+  return s.stopped
+end
+
+# Lists hold turns with a rank above them, so that sorting the numbers sorts the turns, lowest rank first.
+# Between the two is where the turn was in the list, which keeps equal ranks in order.
+const _RANK_SHIFT = 32
+
+fn _ranked (rank: i64, i: i64, turn: i64) -> i64
+  return rank << _RANK_SHIFT | i << TURN_BITS | turn
+end
+
+fn _turn_of (ranked: i64) -> i64
+  return ranked & (1 << TURN_BITS) - 1
+end
+
+# The rank of a turn with nothing to recommend it. The more a turn refuted, the lower its rank, down to one. The
+# table's turn ranks zero.
+const _LAST = 1 << 30
+
+# Ranks the turns from `first` on.
+io _rank (s: Searcher, first: i64, best: i64)
+  list = s.list
+  color = s.board.to_move()
+  for i in first..list.len
+    turn = list[i]
+    rank = max(_LAST - s.refutals.scores[_slot(color, turn)], 1)
+    list[i] = _ranked(if turn == best then 0 else rank end, i - first, turn)
+  end
+end
+
+# Moves the lowest of the turns from `at` on to the front of them. Most nodes stop after a turn or two, so this
+# beats sorting them all first.
+io _pick (list: vec, at: i64) -> i64
+  # Read without the bounds check: this loop is a tenth of a search in WebAssembly with it.
+  turns = vec_ptr(list)
+  lowest = at
+  low = list[at]
+  for i in at + 1..list.len
+    x = ptr_read_i64(turns, i * 8)
+    if x < low
+      low = x
+      lowest = i
+    end
+  end
+  list[lowest] = list[at]
+  list[at] = low
+  return low
+end
+
+# The value of the board to the player to move, looking `depth` turns ahead. Only values between `alpha` and
+# `beta` are exact: anything at or outside them is as good as they are.
+io negamax (s: Searcher, depth: i64, alpha: i64, beta: i64) -> i64
+  if s._visit()
+    return 0
+  end
+  if depth == 0
+    return s._settle(s.noisy_depth, alpha, beta)
+  end
+  g = s.board
+  # Before the table, which can't tell a third visit from the first.
+  o = g.outcome()
+  if o != Outcome.Open
+    return final_value(o, g.to_move())
+  end
+  key = g.position_key()
+  known = s.table.probe(key)
+  if known != 0 && depth_of(known) >= depth
+    value = value_of(known)
+    bound = bound_of(known)
+    if bound != Bound.Upper
+      alpha = max(alpha, value)
+    end
+    if bound != Bound.Lower
+      beta = min(beta, value)
+    end
+    if alpha >= beta
+      return one_turn_later(value)
+    end
+  end
+  if s._holds_after_passing(depth, beta)
+    return beta
+  end
+
+  list = s.list
+  first = list.len
+  g.list_turns(list)
+  s._rank(first, best_of(known))
+  best = -WIN - 1
+  best_turn = NO_TURN
+  low = alpha
+  sorted = 0
+  for i in first..list.len
+    next = if sorted then list[i] else _pick(list, i) end
+    # Once a turn has nothing to recommend it, neither do the rest.
+    sorted = next >> _RANK_SHIFT == _LAST
+    turn = _turn_of(next)
+    # After a turn that raised alpha, the rest only have to be shown to be no better.
+    value = s.value_of_turn(turn, depth, low, beta, low > alpha)
+    if s.stopped
+      return 0
+    end
+    if value > best
+      best = value
+      best_turn = turn
+      low = max(low, value)
+    end
+    if low >= beta
+      s.refutals.scores[_slot(g.to_move(), turn)] += depth * depth
+      break
+    end
+  end
+  vec_trunc(list, first)
+  s.table.store(key, best, depth, _bound(best, alpha, beta), best_turn)
+  return one_turn_later(best)
+end
+
+# What a search between `alpha` and `beta` learned from its best value.
+fn _bound (value: i64, alpha: i64, beta: i64) -> 0..2
+  return if value <= alpha then Bound.Upper elif value >= beta then Bound.Lower else Bound.Exact end
+end
+
+# The value of taking `turn` with `depth` turns to go, itself included.
+#
+# If it's expected to be no better than `alpha`, a cheap yes-or-no search checks that first.
+io value_of_turn (s: Searcher, turn: i64, depth: i64, alpha: i64, beta: i64, expect_worse: b1) -> i64
+  g = s.board
+  g.apply(turn)
+  value = alpha
+  if expect_worse
+    value = -s.negamax(depth - 1, -alpha - 1, -alpha)
+  end
+  if !expect_worse || value > alpha && value < beta
+    value = -s.negamax(depth - 1, -beta, -value)
+  end
+  if !s.stopped
+    g.undo()
+  end
+  return value
+end
+
+# Whether the player to move is doing so well that even passing keeps them at `beta`.
+io _holds_after_passing (s: Searcher, depth: i64, beta: i64) -> b1
+  g = s.board
+  if !s.null_move_pruning || depth <= _PASS_REDUCTION || g.score(s.aggression) < beta
+    return 0
+  end
+  return s.value_of_turn(PASS, depth - _PASS_REDUCTION + 1, beta - 1, beta, 0) >= beta
+end
+
+# The value of a position on the last ply, after playing out any noisy turns.
+io _settle (s: Searcher, depth: i64, alpha: i64, beta: i64) -> i64
+  g = s.board
+  o = g.outcome()
+  if o != Outcome.Open
+    return final_value(o, g.to_move())
+  end
+  # Nobody has to take a noisy turn, so stopping here is always an option.
+  best = g.score(s.aggression)
+  if depth == 0 || best >= beta
+    return best
+  end
+  list = s.list
+  first = list.len
+  g.list_noisy(list)
+  for i in first..list.len
+    if s._visit()
+      return 0
+    end
+    g.apply(list[i])
+    best = max(best, -s._settle(depth - 1, -beta, -max(alpha, best)))
+    if s.stopped
+      return 0
+    end
+    g.undo()
+    if best >= beta
+      break
+    end
+  end
+  vec_trunc(list, first)
+  return best
+end
+
+# Searches every root turn `depth` deep and returns the best value. Turns that beat all the ones before them
+# move to the front, so afterwards the best comes first.
+io search_root (s: Searcher, depth: i64, alpha: i64, beta: i64) -> i64
+  roots = s.roots
+  best = -WIN - 1
+  for i in 0..roots.len
+    turn = roots[i]
+    value = s.value_of_turn(turn, depth, max(alpha, best), beta, i > 0)
+    if s.stopped
+      return 0
+    end
+    if value > best
+      best = value
+      for k in 0..i
+        roots[i - k] = roots[i - k - 1]
+      end
+      roots[0] = turn
+    end
+    if best >= beta
+      break
+    end
+  end
+  s.table.store(s.board.position_key(), best, depth, _bound(best, alpha, beta), roots[0])
+  return best
+end

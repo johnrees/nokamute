@@ -1,0 +1,355 @@
+# `uhp-debug`: checks another engine against known positions, then against our own move generator in
+# random games.
+
+use ../hive/game
+use ../hive/turns
+use ../hive/notation
+use ../uhp/client
+use ../uhp/suite
+use ./args
+use ./console
+use ./perft as counting
+
+# How long each random game goes before it's taken back.
+const ROLLOUT = 20
+
+# What a case or an exploration comes to. `Broken` is an engine that can't be talked to any more.
+enum Verdict { Passed, Failed, Broken }
+
+struct _Case
+  name: bytes
+  game: bytes
+  moves: bytes
+end
+
+# `word` in a terminal color. String literals have no escape for the escape character.
+io _colored (out: bytes, color: ptr, word: ptr)
+  bytes_push_u8(out, 27)
+  put(out, color)
+  put(out, word)
+  bytes_push_u8(out, 27)
+  put(out, "[m")
+end
+
+io _failed (out: bytes)
+  _colored(out, "[31m", "FAILED")
+end
+
+io _passed (out: bytes)
+  _colored(out, "[32m", "passed")
+  put(out, "\n")
+end
+
+io _say_list (out: bytes, title: ptr, moves: bytes)
+  if moves.len > 0
+    put(out, "  ")
+    put(out, title)
+    put(out, ": ")
+    bytes_push(out, moves)
+    put(out, "\n")
+  end
+end
+
+io _refused (engine: Client, out: bytes, case: _Case, step: bytes, verbose: i64) -> Verdict
+  if engine.fault != Fault.Refused
+    complain("", engine.why, "")
+    return Verdict.Broken
+  end
+  _failed(out)
+  put(out, " ")
+  bytes_push(out, step)
+  put(out, ": ")
+  bytes_push(out, engine.why)
+  put(out, "\n")
+  if verbose
+    put(out, "  testcase: ")
+    bytes_push(out, case.game)
+    put(out, "\n  game log: ")
+    put_game_log(out, engine.game)
+    put(out, "\n")
+  end
+  return Verdict.Failed
+end
+
+io _check (engine: Client, case: _Case, verbose: i64, out: bytes) -> Verdict
+  step = bytes_new(64)
+  field = bytes_new(256)
+  state = bytes_new(32)
+  reply = bytes_new(4096)
+  copy_field(field, case.game, 0)
+  put(step, "newgame")
+  if !engine.start_game(field)
+    return _refused(engine, out, case, step, verbose)
+  end
+  bytes_push(reply, field)
+  put(reply, ";NotStarted")
+  i = 3
+  while copy_field(field, case.game, i)
+    bytes_clear(step)
+    put(step, "play ")
+    bytes_push(step, field)
+    if !engine.play_text(field)
+      return _refused(engine, out, case, step, verbose)
+    end
+    bytes_clear(reply)
+    bytes_push(reply, engine.answer)
+    i += 1
+  end
+  if !copy_field(field, case.game, 1)
+    put(field, "not found")
+  end
+  if !copy_field(state, reply, 1)
+    put(state, "not found")
+  end
+  if !str_eq(bytes_ptr(state), state.len, bytes_ptr(field), field.len)
+    _failed(out)
+    put(out, " end state expected ")
+    bytes_push(out, field)
+    put(out, " found ")
+    bytes_push(out, state)
+    put(out, "\n")
+    if verbose
+      put(out, "  testcase: ")
+      bytes_push(out, case.game)
+      put(out, "\n  engine state: ")
+      bytes_push(out, reply)
+      put(out, "\n")
+    end
+    return Verdict.Failed
+  end
+  if !str_eq(field, "InProgress")
+    _passed(out)
+    return Verdict.Passed
+  end
+  bytes_clear(step)
+  put(step, "validmoves")
+  if !engine.valid_moves()
+    return _refused(engine, out, case, step, verbose)
+  end
+  g = new_game(BASE)
+  load_game(g, case.game)
+  d = g.move_difference(case.moves, engine.answer)
+  if d.no_difference()
+    _passed(out)
+    return Verdict.Passed
+  end
+  _failed(out)
+  if d.expected != d.actual
+    put(out, " expected ")
+    bytes_push_i64(out, d.expected)
+    put(out, " moves, found ")
+    bytes_push_i64(out, d.actual)
+    put(out, "\n")
+  else
+    put(out, " valid moves differ (")
+    bytes_push_i64(out, d.actual)
+    put(out, " moves each)\n")
+  end
+  if verbose
+    put(out, "  testcase: ")
+    bytes_push(out, case.game)
+    put(out, "\n")
+    put_picture(out, g)
+    _say_list(out, "missing moves", d.missing)
+    _say_list(out, "extra moves", d.extra)
+    _say_list(out, "invalid expected moves", d.invalid_expected)
+    _say_list(out, "invalid engine moves", d.invalid_actual)
+    put(out, "  expected moves: ")
+    bytes_push(out, case.moves)
+    put(out, "\n  engine moves: ")
+    bytes_push(out, engine.answer)
+    put(out, "\n")
+  end
+  return Verdict.Failed
+end
+
+io _run_suite (engine: Client, verbose: i64, out: bytes) -> Verdict
+  put(out, "UHP testsuite for ")
+  bytes_push(out, engine.name)
+  put(out, "\n")
+  result = Verdict.Passed
+  i = 0
+  while 1
+    case = alloc _Case
+    case.name = bytes_new(64)
+    case.game = bytes_new(512)
+    case.moves = bytes_new(1024)
+    push_case(i, 0, case.name)
+    if case.name.len == 0
+      break
+    end
+    push_case(i, 1, case.game)
+    push_case(i, 2, case.moves)
+    i += 1
+    put(out, "Test ")
+    bytes_push(out, case.name)
+    put(out, "... ")
+    emit(out)
+    if !engine.supports(case.game)
+      put(out, "skipped\n")
+    else
+      verdict = _check(engine, case, verbose, out)
+      if verdict == Verdict.Broken
+        return verdict
+      end
+      if verdict == Verdict.Failed
+        result = verdict
+      end
+    end
+    emit(out)
+  end
+  return result
+end
+
+io _contains (turns: vec, turn: i64) -> b1
+  for i in 0..turns.len
+    if turns[i] == turn
+      return 1
+    end
+  end
+  return 0
+end
+
+# Lists the turns of `a` that aren't in `b`.
+io _say_only (out: bytes, g: @ptr(Game), title: ptr, a: vec, b: vec)
+  list = bytes_new(1024)
+  for i in 0..a.len
+    if !_contains(b, a[i])
+      if list.len > 0
+        put(list, ";")
+      end
+      g.push_move(a[i], list)
+    end
+  end
+  _say_list(out, title, list)
+end
+
+io _show_position (out: bytes, g: @ptr(Game))
+  put(out, "game log: ")
+  put_game_log(out, g)
+  put(out, "\n")
+end
+
+# Reports the first position where the engine's legal turns or outcome differ from ours.
+io _explore (engine: Client, start: bytes, games: i64, out: bytes) -> Verdict
+  put(out, "\nExploring random games to compare with nokamute's move generator...\n")
+  emit(out)
+  if !engine.start_game(start)
+    complain("", engine.why, "")
+    return Verdict.Broken
+  end
+  g = new_game(BASE)
+  if !load_game(g, start)
+    complain("not a game string: '", start, "'")
+    return Verdict.Broken
+  end
+  seed = clock_ns() | 1
+  ours = vec_new(1024)
+  theirs = vec_new(1024)
+  state = bytes_new(32)
+  iteration = 0
+  while games < 0 || iteration < games
+    if iteration % 100 == 0
+      put(out, "iter ")
+      bytes_push_i64(out, iteration)
+      put(out, "\n")
+      emit(out)
+    end
+    taken = 0
+    while taken < ROLLOUT
+      vec_clear(ours)
+      g.list_turns(ours)
+      vec_clear(theirs)
+      if !engine.valid_turns(theirs)
+        complain("", engine.why, "")
+        return Verdict.Broken
+      end
+      same = ours.len == theirs.len
+      for i in 0..ours.len
+        same = same && _contains(theirs, ours[i])
+      end
+      for i in 0..theirs.len
+        same = same && _contains(ours, theirs[i])
+      end
+      if !same
+        _show_position(out, g)
+        put(out, "iteration ")
+        bytes_push_i64(out, iteration)
+        put(out, " found discrepancy: ")
+        bytes_push_i64(out, ours.len)
+        put(out, " vs ")
+        bytes_push_i64(out, theirs.len)
+        put(out, " moves\n")
+        put_picture(out, g)
+        _say_only(out, g, "nokamute only moves", ours, theirs)
+        _say_only(out, g, "UHP engine only moves", theirs, ours)
+        emit(out)
+        return Verdict.Failed
+      end
+      # A step of xorshift.
+      seed ^= seed << 13
+      seed ^= ushr(seed, 7)
+      seed ^= seed << 17
+      turn = ours[ushr(seed, 1) % ours.len]
+      g.apply(turn)
+      taken += 1
+      if !engine.play_turn(turn)
+        complain("", engine.why, "")
+        return Verdict.Broken
+      end
+      bytes_clear(state)
+      bytes_push(state, STATE_NAMES[g.game_state()])
+      if !str_eq(bytes_ptr(state), state.len, bytes_ptr(engine.scratch), engine.scratch.len)
+        put(out, "iter ")
+        bytes_push_i64(out, iteration)
+        put(out, " game end disagreement: ours=")
+        bytes_push(out, state)
+        put(out, " engine=")
+        bytes_push(out, engine.scratch)
+        put(out, "\n")
+        _show_position(out, g)
+        put_picture(out, g)
+        emit(out)
+        return Verdict.Failed
+      end
+      if g.outcome() != Outcome.Open
+        break
+      end
+    end
+    if !engine.take_back(taken)
+      complain("", engine.why, "")
+      return Verdict.Broken
+    end
+    for i in 0..taken
+      g.undo()
+    end
+    iteration += 1
+  end
+  return Verdict.Passed
+end
+
+# Returns the exit status: zero if everything agreed.
+io debug_engine (run: Invocation) -> i64
+  out = bytes_new(8192)
+  engine = connect(run.engine)
+  if engine.fault != Fault.None
+    complain("", engine.why, "")
+    engine.hang_up()
+    return 1
+  end
+  suite = _run_suite(engine, run.verbose, out)
+  emit(out)
+  engine.hang_up()
+  if suite == Verdict.Broken || run.search == 0
+    return suite != Verdict.Passed
+  end
+  engine = connect(run.engine)
+  explored = Verdict.Broken
+  if engine.fault != Fault.None
+    complain("", engine.why, "")
+  else
+    explored = _explore(engine, standard_game(run.search), run.games, out)
+  end
+  engine.hang_up()
+  return suite != Verdict.Passed || explored != Verdict.Passed
+end

@@ -1,0 +1,26 @@
+# Random numbers that depend only on where they start.
+
+use ../hive/game
+
+struct Random
+  state: i64
+end
+
+io seed (r: Random, seed: i64, g: @ptr(Game))
+  r.state = mix(seed) ^ g.position_key()
+end
+
+# A number from zero up to but not including `n`.
+io below (r: Random, n: i64) -> i64
+  r.state += -7046029254386353131
+  return ushr(mix(r.state), 1) % n
+end
+
+io shuffle (r: Random, list: vec)
+  for left in 1..list.len
+    i = r.below(left + 1)
+    t = list[i]
+    list[i] = list[left]
+    list[left] = t
+  end
+end

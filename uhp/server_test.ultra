@@ -1,0 +1,337 @@
+use ../search/engine
+use ./server
+
+struct Session
+  server: Server
+  out: bytes
+end
+
+io session (cores: i64) -> Session
+  options = default_options()
+  options.table_mib = 1
+  options.threads = 1
+  s = alloc Session
+  s.server = if cores == 0 then new_server(options) else native_server(options) end
+  s.server.cores = cores
+  s.out = bytes_new(1 << 17)
+  return s
+end
+
+# Runs one command and leaves the reply in `s.out`.
+io send (s: Session, line: ptr)
+  bytes_clear(s.out)
+  command(s.server, line, str_len(line), s.out)
+end
+
+# Whether the last reply was exactly `expected`, then `ok`.
+io replied (s: Session, expected: ptr) -> b1
+  n = str_len(expected)
+  return s.out.len == n + 4 && str_eq(bytes_ptr(s.out), n, expected, n) && str_eq(s.out[n..], "\nok\n")
+end
+
+io says (s: Session, line: ptr, expected: ptr)
+  s.send(line)
+  if !s.replied(expected)
+    text = s.out
+    print("{text}")
+    assert(0)
+  end
+end
+
+# Whether the last reply starts with `text`.
+io starts (s: Session, text: ptr) -> b1
+  n = str_len(text)
+  return s.out.len >= n && str_eq(bytes_ptr(s.out), n, text, n)
+end
+
+# Whether the last reply is one of the opening turns.
+io opened (s: Session) -> b1
+  return s.replied("wG1") || s.replied("wS1") || s.replied("wA1") || s.replied("wB1")
+end
+
+# Sends `play` with each line of the last reply before its `ok`, and returns how many there were.
+io play_each_line (s: Session) -> i64
+  lines = bytes_new(1 << 12)
+  bytes_push(lines, s.out[..s.out.len - 3])
+  turn = bytes_new(64)
+  from = 0
+  count = 0
+  while from < lines.len
+    len = mem_find_u8(lines[from..], '\n')
+    bytes_clear(turn)
+    bytes_push(turn, "play ")
+    bytes_push(turn, lines[from..from + len])
+    bytes_clear(s.out)
+    command(s.server, bytes_ptr(turn), turn.len, s.out)
+    assert(s.starts("Base"))
+    from += len + 1
+    count += 1
+  end
+  return count
+end
+
+test a_game_is_played_undone_and_searched
+  s = session(0)
+  s.says("info", "id nokamute 2.0.0\nMosquito;Ladybug;Pillbug")
+  s.says("validmoves", "err GameNotStarted")
+  s.says("newgame", "Base;NotStarted;White[1]")
+  s.says("validmoves", "wG1;wS1;wA1;wB1")
+  s.send("bestmove depth 1")
+  assert(s.opened())
+  s.send("bestmove time 00:00:01")
+  assert(s.opened())
+  s.send("bestmove depthorseconds 1 3600")
+  assert(s.opened())
+  s.send("bestmove depthorseconds 99 0.05")
+  assert(s.opened())
+  s.says("play wA1", "Base;InProgress;Black[1];wA1")
+  s.says("pv", "err EngineError(\"game changed since last engine move\")")
+  s.says("  play bB1 -wA1 \r\n", "Base;InProgress;White[2];wA1;bB1 -wA1")
+  s.says("play wQ wA1-", "Base;InProgress;Black[2];wA1;bB1 -wA1;wQ wA1-")
+  s.says("undo", "Base;InProgress;White[2];wA1;bB1 -wA1")
+  s.says("undo 3", "err TooManyUndos")
+  s.says("undo 18446744073709551615", "err TooManyUndos")
+  s.says("undo 18446744073709551616", "err UnrecognizedCommand(\"18446744073709551616\")")
+  s.says("undo +2", "Base;NotStarted;White[1]")
+
+  # Each line of the principal variation is playable after the ones before it.
+  s.send("bestmove depth 3")
+  s.send("pv")
+  assert(s.play_each_line() >= 1)
+  bytes_clear(s.out)
+  assert(command(s.server, " exit", 5, s.out))
+  assert_eq(s.out.len, 0)
+end
+
+test refusals_say_what_was_wrong
+  s = session(0)
+  s.says("play wA1", "err GameNotStarted")
+  s.says("pass", "err GameNotStarted")
+  s.says("undo x", "err GameNotStarted")
+  s.says("pv", "err GameNotStarted")
+  s.says("bestmove", "err GameNotStarted")
+  s.says("newgame Base+MX", "err InvalidGameType(\"Base+MX\")")
+  s.says("newgame  Base", "err InvalidGameType(\" Base\")")
+  s.says("newgame Base;InProgress", "err InvalidGameString(\"Base;InProgress\")")
+  s.says("newgame Base;", "err InvalidGameString(\"Base;\")")
+  s.says("newgame Base;a;b;", "invalidmove ")
+  s.says("validmoves", "err GameNotStarted")
+  s.says("newgame Base+PLM;InProgress;White[1]", "Base+MLP;NotStarted;White[1]")
+  s.says("newgame Base", "Base;NotStarted;White[1]")
+  s.says("play wQ", "invalidmove That is not a valid move")
+  s.says("play wA1 -", "invalidmove wA1 -")
+  s.says("play", "invalidmove ")
+  s.says("pass", "invalidmove That is not a valid move")
+  # A game string that's refused leaves the game alone.
+  s.says("play wS1", "Base;InProgress;Black[1];wS1")
+  s.says("newgame Base+M;InProgress;Black[1];wS1;nonsense", "invalidmove nonsense")
+  s.says("undo 0", "Base;InProgress;Black[1];wS1")
+  s.says("frob \"x\"\t", "err UnrecognizedCommand(\"frob\")")
+  s.says("", "err UnrecognizedCommand(\"\")")
+  s.says("undo -1", "err UnrecognizedCommand(\"-1\")")
+  s.says("undo  1", "err UnrecognizedCommand(\" 1\")")
+  s.says("bestmove", "err UnrecognizedCommand(\"\")")
+  s.says("bestmove depth 256", "err UnrecognizedCommand(\"depth 256\")")
+  s.says("bestmove depth 0", "err EngineError(\"depth must be positive\")")
+  s.says("bestmove depthorseconds 0", "err EngineError(\"depth must be positive\")")
+  s.says("bestmove depthorseconds 1", "err UnrecognizedCommand(\"depthorseconds 1\")")
+  s.says("bestmove depthorseconds 1 2 3", "err UnrecognizedCommand(\"depthorseconds 1 2 3\")")
+  s.says("bestmove time 45", "err UnrecognizedCommand(\"time 45\")")
+  s.says("bestmove time 1:23", "err UnrecognizedCommand(\"time 1:23\")")
+  s.says("bestmove time 01:02:03:04", "err UnrecognizedCommand(\"time 01:02:03:04\")")
+  s.says("bestmove time 0::0", "err UnrecognizedCommand(\"time 0::0\")")
+  s.says("bestmove seconds 01:23:45", "err UnrecognizedCommand(\"seconds 01:23:45\")")
+  s.says("bestmove seconds 2e1", "err UnrecognizedCommand(\"seconds 2e1\")")
+  s.says("bestmove seconds 1.", "err UnrecognizedCommand(\"seconds 1.\")")
+  s.says("bestmove seconds .5", "err UnrecognizedCommand(\"seconds .5\")")
+  s.says("bestmove seconds 1.0000000001", "err UnrecognizedCommand(\"seconds 1.0000000001\")")
+  s.says("bestmove nodes 5", "err UnrecognizedCommand(\"nodes 5\")")
+  # Quotes, backslashes and control characters are escaped, and the rest is left alone.
+  line = bytes_new(32)
+  bytes_push(line, "a\"\\\t")
+  bytes_push_u8(line, 31)
+  bytes_push_u8(line, 1)
+  bytes_push_u8(line, 0)
+  bytes_push_u8(line, 127)
+  bytes_push(line, "é")
+  bytes_clear(s.out)
+  command(s.server, bytes_ptr(line), line.len, s.out)
+  assert(s.replied("err UnrecognizedCommand(\"a\\\"\\\\\\t\\u{1f}\\u{1}\\0\\u{7f}é\")"))
+end
+
+test a_finished_game_lists_and_accepts_no_turns
+  s = session(0)
+  s.send("newgame Base+ML;InProgress;White[10];wB1;bB1 wB1-;wQ /wB1;bQ bB1\\;wA1 -wB1;bQ /bB1;wA1 -wQ;bB1 bQ;wA1 /wQ;bB1 wB1;wA1 -bB1;bB1 bQ/;wA1 -wQ;bB1 bQ;wA1 /wQ;bB1 wB1;wA1 -bB1;bB1 bQ/")
+  assert(s.starts("Base+ML;Draw;"))
+  s.says("validmoves", "")
+  s.says("pass", "invalidmove That is not a valid move")
+  s.says("bestmove depth 1", "err EngineError(\"the game is already over\")")
+  s.says("bestmove nonsense", "err EngineError(\"the game is already over\")")
+  s.send("newgame Base;WhiteWins;Black[8];wS1;bS1 wS1-;wQ -wS1;bQ bS1/;wG1 -wQ;bG1 \\bQ;wG1 bQ\\;bG2 bQ/;wA1 wQ\\;bA1 bG2/;wA1 bG2\\;bA1 \\bG2;wQ \\wS1;bA1 bG2/;wQ /bG1")
+  assert(s.starts("Base;WhiteWins;"))
+  s.says("validmoves", "")
+  s.says("play bA2 /bQ", "invalidmove That is not a valid move")
+end
+
+test pv_applies_only_to_the_game_that_was_searched
+  s = session(0)
+  s.says("newgame", "Base;NotStarted;White[1]")
+  s.send("bestmove depth 2")
+  s.send("pv")
+  assert(!s.starts("err"))
+  # A refused bestmove leaves the line of this game in place.
+  s.says("bestmove depth 0", "err EngineError(\"depth must be positive\")")
+  s.send("pv")
+  assert(!s.starts("err"))
+  # Anything that may have changed the game retires it, and a refused bestmove doesn't bring it back.
+  s.says("play wZ", "invalidmove wZ")
+  s.says("pv", "err EngineError(\"game changed since last engine move\")")
+  s.says("bestmove depth 0", "err EngineError(\"depth must be positive\")")
+  s.says("pv", "err EngineError(\"game changed since last engine move\")")
+  s.send("bestmove depth 2")
+  other = session(0)
+  other.send("newgame")
+  other.says("pv", "err EngineError(\"game changed since last engine move\")")
+  s.send("newgame Base+MX")
+  s.says("pv", "err EngineError(\"game changed since last engine move\")")
+end
+
+test options_are_listed_read_and_set
+  s = session(0)
+  s.says("options", "Aggression;int;3;3;1;5\nRandomOpening;bool;False;False\nTableSizeMiB;int;1;100;1;256\nVerbose;bool;False;False")
+  s.says("options set TableSizeMiB 2", "TableSizeMiB;int;2;100;1;256")
+  s.says("options get  TableSizeMiB", "err UnrecognizedCommand(\"get  TableSizeMiB\")")
+  s.says("options  get TableSizeMiB", "TableSizeMiB;int;2;100;1;256")
+  s.says("options set Verbose True", "Verbose;bool;True;False")
+  s.says("options get NumThreads", "err InvalidOption(\"NumThreads\")")
+  s.says("options set TableSizeMiB 0", "err InvalidOption(\"0\")")
+  s.says("options set TableSizeMiB 500", "err InvalidOption(\"500\")")
+  s.says("options set Verbose true", "err InvalidOption(\"true\")")
+  s.says("options set  Verbose", "err InvalidOption(\"\")")
+  s.says("options set fakeoption", "err UnrecognizedCommand(\"set fakeoption\")")
+  s.says("options get fakeoption", "err InvalidOption(\"fakeoption\")")
+  s.says("options set Verbose True x", "err UnrecognizedCommand(\"set Verbose True x\")")
+  s.says("options frob", "err UnrecognizedCommand(\"frob\")")
+
+  native = session(8)
+  native.says("options", "Aggression;int;3;3;1;5\nBackgroundPondering;bool;False;False\nNumThreads;int;1;8;1;8\nRandomOpening;bool;False;False\nTableSizeMiB;int;1;100;1;256\nVerbose;bool;False;False")
+  native.says("options set NumThreads 9", "err InvalidOption(\"9\")")
+  native.says("options set NumThreads 4", "NumThreads;int;4;8;1;8")
+  native.says("options set BackgroundPondering True", "BackgroundPondering;bool;True;False")
+  assert_eq(native.server.engine.options.threads, 4)
+  native.server.engine.options.strategy = Strategy.Mcts
+  native.says("options set BackgroundPondering False", "err EngineError(\"Unexpected config\")")
+end
+
+# A xorshift generator over `v[0]`.
+io draw (seed: vec, n: i64) -> i64
+  x = seed[0]
+  x ^= x << 13
+  x ^= ushr(x, 7)
+  x ^= x << 17
+  seed[0] = x
+  return ushr(x, 1) % n
+end
+
+const _COMMANDS = [
+  "info", "newgame Base+MLP", "newgame Base;InProgress;Black[1];wS1", "validmoves", "play wS1", "play bG1 wS1-",
+  "play wQ -wS1", "pass", "bestmove depth 1", "bestmove seconds 0", "bestmove depthorseconds 2 0.01", "pv",
+  "undo 1", "options get Aggression", "options set TableSizeMiB 2", "options"
+]
+
+test no_command_line_breaks_the_server
+  s = session(2)
+  seed = vec_new(1)
+  vec_push(seed, 0x2545f4914f6cdd1d)
+  line = bytes_new(1 << 16)
+  tail = bytes_new(1 << 16)
+  for _ in 0..3000
+    bytes_clear(line)
+    if draw(seed, 8) == 0
+      for i in 0..draw(seed, 40)
+        bytes_push_u8(line, draw(seed, 256))
+      end
+    else
+      template = draw(seed, _COMMANDS.len)
+      bytes_push(line, _COMMANDS[template])
+      # Cut a piece off, double it or drop a stray byte into it. A mangled limit could ask for hours of
+      # search, so `bestmove` is left whole.
+      mangles = if mem_find(line, "bestmove") == 0 then 0 else draw(seed, 3) end
+      for i in 0..mangles
+        at = draw(seed, line.len + 1)
+        bytes_clear(tail)
+        bytes_push(tail, line[at..])
+        bytes_trunc_to(line, at)
+        match draw(seed, 4)
+          0 => 0
+          1 =>
+            bytes_push_u8(line, draw(seed, 256))
+            bytes_push(line, tail)
+          2 =>
+            bytes_push(line, tail)
+            bytes_push(line, tail)
+          _ => bytes_push(line, tail[min(1, tail.len)..])
+        end
+      end
+    end
+    bytes_clear(s.out)
+    command(s.server, bytes_ptr(line), line.len, s.out)
+  end
+  s.says("newgame", "Base;NotStarted;White[1]")
+  s.says("validmoves", "wG1;wS1;wA1;wB1")
+  s.says("play wS1", "Base;InProgress;Black[1];wS1")
+end
+
+# Shortens `b` to its first `n` bytes.
+io bytes_trunc_to (b: bytes, n: i64)
+  keep = bytes_new(n + 1)
+  bytes_push(keep, b[..n])
+  bytes_clear(b)
+  bytes_push(b, keep)
+end
+
+# Every kind of command, refusals included, leaving a game behind to start over from.
+io round (s: Session)
+  s.send("info")
+  s.send("newgame Base+MLP")
+  s.send("validmoves")
+  s.send("bestmove depth 2")
+  s.send("pv")
+  s.send("play wS1")
+  s.send("play bG1 wS1-")
+  s.send("play wQ -wS1")
+  s.send("play bQ bG1-")
+  s.send("validmoves")
+  s.send("bestmove depth 2")
+  s.send("pv")
+  s.send("bestmove seconds 0.001")
+  s.send("bestmove time 00:00:00")
+  s.send("play nonsense")
+  s.send("pass")
+  s.send("undo 2")
+  s.send("undo 99")
+  s.send("undo x")
+  s.send("options")
+  s.send("options get TableSizeMiB")
+  s.send("options set Verbose True")
+  s.send("options set TableSizeMiB 2")
+  s.send("options set TableSizeMiB 1")
+  s.send("options set Aggression 9")
+  s.send("newgame Base;InProgress;White[1];wS1;wat")
+  s.send("newgame Base+Q")
+  s.send("frobnicate")
+end
+
+test a_warmed_up_server_never_allocates
+  s = session(2)
+  for _ in 0..4
+    round(s)
+  end
+  # Memory is never given back, so allocations only move forward: two in a row show how far one of them goes.
+  first = buf_alloc(8)
+  before = buf_alloc(8)
+  for _ in 0..200
+    round(s)
+  end
+  assert_eq(buf_alloc(8) - before, before - first)
+end

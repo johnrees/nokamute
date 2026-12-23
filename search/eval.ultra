@@ -1,0 +1,189 @@
+# Judging a position without looking ahead.
+
+use ../hive/hex
+use ../hive/game
+use ../hive/turns
+
+# The score of a won position. A lost one is `-WIN` and a draw is zero.
+const WIN = 32767
+
+# What a bug that can move is worth, as a byte per kind. The queen's worth depends on the aggression.
+const _WORTHS = 0x0506080607020200
+const _QUEEN_WORTH = 4
+
+# Bugs that get stuck when there's no gap to crawl out of.
+const _CRAWLERS = 1 << Bug.Queen | 1 << Bug.Spider | 1 << Bug.Ant | 1 << Bug.Pillbug
+
+fn _worth (worths: i64, bug: 0..7) -> 0..255
+  return worths >> bug * 8 & 255
+end
+
+# What the bugs in a hand are worth together. Multiplying two numbers made of bytes adds up the products of the
+# ones that are equally far from opposite ends in the top byte, and no sum here is too big for a byte.
+fn _hand_worth (hand: i64, worths: i64) -> 0..255
+  return ushr(hand * bswap(worths), 56)
+end
+
+# The kinds of bug beside a cell, as a bit each.
+io _bugs_beside (g: @ptr(Game), at: 0..1023) -> 0..255
+  near = 0
+  comptime for i in 0..6
+    tile = g.tiles[neighbor(at, i)]
+    near |= (tile != 0) << tile_bug(tile)
+  end
+  return near
+end
+
+# A mosquito is worth whatever it can copy; the last neighbor in clockwise order decides, queens aside.
+io _mosquito_worth (g: @ptr(Game), at: 0..1023, worths: i64) -> i64
+  worth = 0
+  comptime for i in 0..6
+    tile = g.tiles[neighbor(at, i)]
+    if tile != 0 && tile_bug(tile) != Bug.Queen
+      worth = _worth(worths, tile_bug(tile))
+    end
+  end
+  return worth
+end
+
+# Whether a queen thrown to `at` would have at least three ways on, counting the cell she came from.
+io _roomy (g: @ptr(Game), queen: 0..1023, at: 0..1023) -> b1
+  ways = 0
+  comptime for i in 0..6
+    next = neighbor(at, i)
+    ways += next == queen || g.tiles[next] == 0
+  end
+  return ways >= 3
+end
+
+# Whether a pillbug at `at` could throw `queen` to a cell that's roomy, or to one that isn't.
+io _can_throw_to (g: @ptr(Game), queen: 0..1023, at: 0..1023, roomy: b1) -> b1
+  for i in 0..6
+    to = neighbor(at, i)
+    if g.tiles[to] == 0 && g._roomy(queen, to) == roomy
+      return 1
+    end
+  end
+  return 0
+end
+
+# Whether a cell touches no enemy, the condition for placing a bug there.
+io _placeable (g: @ptr(Game), color: 0..1, at: 0..1023) -> b1
+  for i in 0..6
+    tile = g.tiles[neighbor(at, i)]
+    if tile != 0 && tile_color(tile) != color
+      return 0
+    end
+  end
+  return 1
+end
+
+# Whether a player still has a pillbug to place beside their queen.
+io _spare_rescuer (g: @ptr(Game), color: 0..1) -> b1
+  queen = g.queens[color]
+  if g.in_hand(color, Bug.Pillbug) == 0 || g.heights[queen] != 1
+    return 0
+  end
+  for i in 0..6
+    if g._placeable(color, neighbor(queen, i))
+      return 1
+    end
+  end
+  return 0
+end
+
+# The value of an unfinished position for the player to move: how freely the bugs can move and how much room
+# the queens have left. `aggression` runs from 1 (careful) to 5 (goes for the queen).
+#
+# A queen in hand is treated as standing on the start cell, so early bugs already jostle for the room around it.
+io score (g: @ptr(Game), aggression: 1..5) -> i64
+  worths = _WORTHS | aggression * _QUEEN_WORTH
+  crowding = aggression * 10
+  g.find_pinned()
+  # The lead of the color being counted, so it changes sign in between.
+  lead = 0
+  # How crowded that color's queen is by its own bugs, and the other queen by everything so far.
+  crowded = 0
+  for color in 0..2
+    queen = g.queens[color]
+    target = g.queens[1 - color]
+    pressed = crowded
+    crowded = 0
+    freedom = 0
+    rescuer = 0
+    threat = 0
+    for i in 0..g.top_count[color]
+      at = g.top(color, i)
+      bug = tile_bug(g.tiles[at])
+      worth = _worth(worths, bug)
+      throws = bug == Bug.Pillbug
+      stuck = 0
+      if g.heights[at] > 1
+        # Whatever climbed up here moves like a beetle.
+        worth = _worth(worths, Bug.Beetle) * 2
+      else
+        crawler = bit(_CRAWLERS, bug)
+        if bug == Bug.Mosquito
+          near = g._bugs_beside(at)
+          worth = g._mosquito_worth(at, worths)
+          throws = bit(near, Bug.Pillbug)
+          crawler = (near | _CRAWLERS) == _CRAWLERS
+        end
+        stuck = g.is_pinned(at) || crawler && crawls(g.around[at]) == 0
+      end
+      if touches(queen, at)
+        # A bug that can leave crowds its queen less.
+        crowded += if stuck then crowding else crowding / 2 end
+        rescuer |= throws && g.heights[queen] == 1 && g._can_throw_to(queen, at, 1)
+      end
+      if touches(target, at)
+        # It's there to stay, so its freedom is worth nothing and the crowding a little extra.
+        worth = 0
+        pressed += crowding * 12 / 10
+        threat |= throws && g._can_throw_to(target, at, 0)
+      end
+      if !stuck
+        freedom += worth * 2
+      end
+    end
+    # The more careful the player, the more the opponent's freedom counts.
+    if color != g.to_move() && aggression < 3
+      freedom = freedom * (5 - aggression) / 2
+    end
+    rescue = aggression * 40 * rescuer + aggression * 20 * g._spare_rescuer(color)
+    lead = _hand_worth(g.hand(color), worths) + freedom + pressed + crowding * threat + rescue - lead
+  end
+  lead -= crowded
+  return if g.to_move() == Color.Black then lead else -lead end
+end
+
+# Appends the turns worth following past the last ply of a search, or nothing if the position is quiet.
+#
+# A bug that was just placed often pins its own neighbors and isn't where it's needed yet, so whoever placed
+# one gets to move it before the position is judged, and the other player gets a turn to allow that.
+#
+# This only looks at a player whose queen is on the board, once both have had two turns.
+io list_noisy (g: @ptr(Game), out: vec)
+  me = g.to_move()
+  if g.ply < 4 || !g.has_queen(me)
+    return 0
+  end
+  mine = g.turns[g.ply - 2]
+  if kind(mine) == Kind.Place && !touches(origin(mine), g.queens[1 - me])
+    first = out.len
+    g.list_moves(out)
+    kept = first
+    for i in first..out.len
+      if origin(out[i]) == origin(mine)
+        out[kept] = out[i]
+        kept += 1
+      end
+    end
+    vec_trunc(out, kept)
+    return 0
+  end
+  theirs = g.last_turn()
+  if kind(theirs) == Kind.Place && !touches(origin(theirs), g.queens[me])
+    g.list_moves(out)
+  end
+end

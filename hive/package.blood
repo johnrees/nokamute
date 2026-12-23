@@ -1,7 +1,0 @@
-/// The rules of Hive: board, legal turns, outcome. Pure code with no services.
-Package {
-    name: "hive"
-    src: "."
-    caps: []
-    test_deps: [Dep { name: "verify", source: .Blood }]
-}

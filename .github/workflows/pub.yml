@@ -14,7 +14,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@v4
-    - run: sh .github/install-blood.sh
+    - run: sudo apt-get update -qq && sudo apt-get install -y -qq binaryen
+    - run: sh .github/install-ultra.sh
     - run: sh .github/release.sh
     - run: gh release create "$GITHUB_REF_NAME" --generate-notes nokamute_linux_amd64.tar.gz nokamute_wasm32.zip
       env:

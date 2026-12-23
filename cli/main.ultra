@@ -1,0 +1,60 @@
+# The `nokamute` executable.
+
+use ../search/engine
+use ../uhp/client
+use ../uhp/server
+use ./args
+use ./console
+use ./perft as counting
+use ./play
+use ./interactive
+use ./debug
+
+io _help ()
+  text = "nokamute hive engine 2.0.0\n\ncommands:\n cli:   Interactive interface to a game\n uhp:   Run as a Universal Hive Protocol engine (the default)\n play [--game-type=] [--depth=] [--timeout=] [player1] [player2]:\n        Play a game, with each player being \"human\", \"ai|nokamute\",\n        or a path to a UHP engine\n perft [--parallel] [--depth=] [game_state]:\n        Count the number of game states at each depth\n uhp-debug [--search=game_state] [--games=] [--verbose|--uhp-verbose] engine_command\n        Run external UHP engine through correctness testsuite,\n        then randomly search for discrepancies with nokamute's move generator.\n\nengine flags:\n --verbose\n --strategy=iterative|mcts|mtdf|random\n --table-mb=[int]\n --num-threads=[int]|all\n --aspiration-window=[int]\n --double-step\n --quiet-search\n --null-move-pruning\n --background-ponder\n"
+  io_write(1, text, str_len(text))
+end
+
+# Answers UHP commands until `exit` or the end of the input.
+io _serve (options: Options)
+  s = native_server(options)
+  input = new_reader(0)
+  out = bytes_new(65536)
+  # Start with what `info` says.
+  line = word("info")
+  while !s.command(bytes_ptr(line), line.len, out)
+    emit(out)
+    if !input.read_line()
+      break
+    end
+    line = input.line
+  end
+end
+
+io _run (run: Invocation) -> i64
+  if run.error != 0
+    complain("", run.error, "")
+    return 2
+  end
+  # Turns that are equally good shouldn't come out the same every time.
+  run.options.seed = clock_ns()
+  match run.command Command
+    Help => _help()
+    Uhp => _serve(run.options)
+    Interactive => interact(run.options)
+    Play => return play_game(run)
+    Perft => return count_positions(run)
+    UhpDebug => return debug_engine(run)
+  end
+  return 0
+end
+
+io main ()
+  words: Vec<bytes> = vec_new(arg_count() + 1)
+  for i in 0..arg_count()
+    w = bytes_new(arg_len(i) + 1)
+    bytes_push(w, arg_ptr(i), arg_len(i))
+    vec_push(words, w)
+  end
+  exit(_run(parse_args(words)))
+end

@@ -1,0 +1,108 @@
+use ../hive/game
+use ../hive/notation
+use ./client
+use ./suite
+
+io _bytes (text: ptr) -> bytes
+  b = bytes_new(64)
+  bytes_push(b, text, str_len(text))
+  return b
+end
+
+# An engine made of shell: greets, then runs `script`.
+io _fake (script: ptr) -> Client
+  argv: Vec<bytes> = vec_new(3)
+  vec_push(argv, _bytes("/bin/sh"))
+  vec_push(argv, _bytes("-c"))
+  whole = _bytes("printf 'id fake 1\\nMosquito;Pillbug\\nok\\n'; ")
+  bytes_push(whole, script, str_len(script))
+  vec_push(argv, whole)
+  return connect(argv)
+end
+
+test the_greeting_names_the_engine_and_its_expansions
+  c = _fake("read line")
+  assert c.fault == Fault.None && str_eq(c.name, "fake 1")
+  assert c.supports(_bytes("Base"))
+  assert c.supports(_bytes("Base+PM;InProgress;White[2]"))
+  assert !c.supports(_bytes("Base+ML"))
+  c.hang_up()
+end
+
+# What becomes of a command sent to an engine that runs `script`.
+io _outcome (script: ptr) -> Fault
+  c = _fake(script)
+  c.take_back(1)
+  c.hang_up()
+  return c.fault
+end
+
+test an_error_reply_and_a_dead_engine_are_told_apart
+  assert _outcome("read line; printf 'err no\\nok\\n'; read line") == Fault.Refused
+  assert _outcome("read line") == Fault.Closed
+  assert _outcome("read line; printf 'partial\\n'") == Fault.Closed
+  # Writing to an engine that has already gone must not kill us.
+  assert _outcome("exit 0") == Fault.Closed
+end
+
+test a_program_that_cannot_be_started_is_a_fault
+  argv: Vec<bytes> = vec_new(1)
+  vec_push(argv, _bytes("/nonexistent/engine"))
+  c = connect(argv)
+  assert c.fault == Fault.CantRun && str_eq(c.why, "can't run /nonexistent/engine")
+  c.hang_up()
+end
+
+test arguments_reach_the_engine_as_written
+  argv: Vec<bytes> = vec_new(5)
+  vec_push(argv, _bytes("/bin/sh"))
+  vec_push(argv, _bytes("-c"))
+  vec_push(argv, _bytes("printf 'id %s\\nok\\n' \"$0\""))
+  vec_push(argv, _bytes("it's $HOME; \"two\"  words"))
+  c = connect(argv)
+  assert str_eq(c.name, "it's $HOME; \"two\"  words")
+  c.hang_up()
+end
+
+# A position with both queens down, White to move.
+io _position () -> @ptr(Game)
+  g = new_game(BASE)
+  text = _bytes("Base;InProgress;White[3];wG1;bG1 wG1-;wQ -wG1;bQ bG1-")
+  assert g.read_game(bytes_ptr(text), text.len, vec_new(1024), bytes_new(64))
+  return g
+end
+
+test moves_match_by_meaning_not_spelling
+  d = _position().move_difference(_bytes("wA1 \\wG1"), _bytes(" wA1 wQ/ ;"))
+  assert d.no_difference() && d.expected == 1 && d.actual == 1
+end
+
+test missing_extra_duplicate_and_unreadable_moves_are_reported
+  d = _position().move_difference(_bytes("wA1 \\wG1;junk"), _bytes("wA1 -wQ;wA1 -wQ;?"))
+  assert str_eq(d.missing, "wA1 \\wG1")
+  assert str_eq(d.extra, "wA1 -wQ;wA1 -wQ")
+  assert str_eq(d.invalid_expected, "junk") && str_eq(d.invalid_actual, "?")
+  assert d.expected == 2 && d.actual == 3
+end
+
+# Every listed turn of the suite reads as a turn, so that a failure there is the engine's.
+test the_suite_is_readable
+  g = new_game(BASE)
+  game = bytes_new(1024)
+  moves = bytes_new(1024)
+  cases = 0
+  while 1
+    bytes_clear(game)
+    push_case(cases, 1, game)
+    if game.len == 0
+      break
+    end
+    bytes_clear(moves)
+    push_case(cases, 2, moves)
+    assert g.read_game(bytes_ptr(game), game.len, vec_new(1024), bytes_new(64))
+    d = g.move_difference(moves, moves)
+    assert d.no_difference()
+    cases += 1
+  end
+  assert cases == 21
+end

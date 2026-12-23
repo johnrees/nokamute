@@ -1,0 +1,266 @@
+use ../hive/hex
+use ../hive/game
+use ../hive/turns
+use ../hive/notation
+use ./engine
+use ./eval
+use ./negamax
+use ./random
+use ./table
+
+io _game (text: ptr) -> @ptr(Game)
+  g = new_game(BASE)
+  assert(g.read_game(text, str_len(text), vec_new(512), bytes_new(64)))
+  return g
+end
+
+# An engine that searches the same way every time.
+io _engine () -> Engine
+  o = default_options()
+  o.table_mib = 1
+  o.threads = 1
+  return new_engine(o)
+end
+
+# White's ant can close the last gap around the black queen.
+io _one_from_winning () -> @ptr(Game)
+  g = new_game(BASE)
+  g.apply(place(Bug.Queen, START))
+  g.apply(place(Bug.Spider, START + 1))
+  g.apply(place(Bug.Ant, START + 31))
+  g.apply(place(Bug.Ant, START + 32))
+  g.apply(place(Bug.Grasshopper, START + 65))
+  g.apply(place(Bug.Queen, START + 33))
+  g.apply(place(Bug.Beetle, START + 66))
+  g.apply(PASS)
+  return g
+end
+
+const _WINNING_TURN = Kind.Move | (START + 31) << 2 | (START + 34) << 12
+
+# Checks the values found one, two and three turns deep.
+io _finds (text: ptr, one: i64, two: i64, three: i64)
+  e = _engine()
+  e.best_turn(_game(text), 3, -1)
+  assert_eq(e.steps[0].value, one)
+  if is_proven(one)
+    # Nothing left to look for.
+    assert_eq(e.steps.len, 1)
+  else
+    assert_eq(e.steps[1].value, two)
+    assert_eq(e.steps[2].value, three)
+  end
+end
+
+test values_of_known_positions
+  _finds("Base;InProgress;White[11];wS1;bA1 wS1-;wG1 \\wS1;bQ bA1/;wA1 \\wG1;bG1 \\bQ;wQ /wS1;bG2 bG1/;wA2 /wQ;bS1 bQ-;wA3 -wA2;bS2 bG2-;wA3 wA2\\;bA2 bA1\\;wA3 bS1-;bA2 \\bS2;wG2 wA3/;bA2 \\wG2;wA3 wG2\\;bB1 bA2/", 118, 103, 112)
+  _finds("Base+MLP;InProgress;White[21];wG1;bG1 \\wG1;wL /wG1;bB1 \\bG1;wA1 /wL;bA1 -bB1;wQ wL\\;bQ bA1\\;wA1 wQ-;bB1 bG1/;wA1 /wL;bS1 -bA1;wP /wA1;bS2 bB1/;wM wQ-;bL /bS1;wS1 -wP;bG2 bA1/;wA2 wM-;bM bS2-;wA2 \\wS1;bM -bS2;wA2 bQ\\;bB2 /bL;wS2 /wA2;bS2 \\bG2;wB1 wM-;bP -bB2;wS1 wP\\;bG3 \\bM;wL bB1\\;bB1 wL;wS1 -wP;bP bP\\;wS1 wA1\\;bB1 bB1\\;wL bB1\\;bA2 bB1/;wA3 wQ\\;bA3 bP\\", 114, 40, 169)
+  _finds("Base+MLP;InProgress;White[16];wA1;bP -wA1;wM wA1\\;bL -bP;wB1 wM\\;bM \\bP;wQ wB1-;bQ -bM;wQ \\wQ;bS1 bL\\;wP /wB1;bS2 \\bQ;wP wB1\\;bG1 /bS2;wQ wQ\\;bL /bG1;wB2 wP\\;bG2 \\bM;wG1 \\wQ;bG2 -bS2;wA2 /wP;bS1 bQ\\;wL wQ\\;bA1 bM/;wQ wQ/;bA1 /bL;wB2 wA2;bG3 /bG2;wG2 wP\\;bA1 /bG3", 2, -112, -1)
+  _finds("Base+MLP;InProgress;White[16];wS1;bG1 wS1-;wP -wS1;bG2 bG1-;wL -wP;bQ bG2/;wQ wP\\;bA1 bG1\\;wM \\wP;bA1 bQ/;wM wS1\\;bL bG2\\;wQ wQ\\;bM bA1/;wS2 wL\\;bG3 -bA1;wL \\bG1;bP bQ\\;wA1 \\wP;bM -wA1;wA2 wM\\;bM bM\\;wS2 wP\\;bA1 -wA1;wA2 bP/;wA1 bM\\;wQ wA1\\;bA1 \\wA2;wA1 /wA1;bA2 bP\\", 32767, 32767, 32767)
+end
+
+# The value of a position with no table, no pruning and no ordering.
+io _plain_value (g: @ptr(Game), depth: i64) -> i64
+  if g.outcome() != Outcome.Open
+    return final_value(g.outcome(), g.to_move())
+  end
+  if depth == 0
+    return g.score(3)
+  end
+  turns = vec_new(256)
+  g.list_turns(turns)
+  best = -WIN
+  for i in 0..turns.len
+    g.apply(turns[i])
+    best = max(best, -g._plain_value(depth - 1))
+    g.undo()
+  end
+  return one_turn_later(best)
+end
+
+# Wins and losses without how far off they are, which the table can put a turn out.
+io _rounded (value: i64) -> i64
+  return if !is_proven(value) then value elif value > 0 then WIN else -WIN end
+end
+
+test every_way_of_searching_finds_the_plain_value
+  g = new_game(BASE)
+  board = new_game(BASE)
+  random = alloc Random
+  list = vec_new(512)
+  e = _engine()
+  for n in 0..60
+    # Without pillbugs, whose effect on the score depends on the order the bugs are listed in.
+    g.reset(n % 4)
+    random.seed(n, g)
+    plies = random.below(20)
+    while g.outcome() == Outcome.Open && g.ply < plies
+      vec_clear(list)
+      g.list_turns(list)
+      g.apply(list[random.below(list.len)])
+    end
+    if g.outcome() != Outcome.Open
+      g.undo()
+    end
+    way = n % 5
+    e.options.table_mib = way != 0
+    e.options.strategy = if way == 1 then Strategy.Mtdf else Strategy.Iterative end
+    e.options.aspiration_window = if way == 2 then 5 else 0 end
+    e.options.double_step = way == 3
+    e.options.seed = n
+    e.reset_engine()
+    depth = 1 + n % 3
+    e.best_turn(g, depth, -1)
+    board.copy_game(g)
+    assert_eq(_rounded(e.steps[e.steps.len - 1].value), _rounded(board._plain_value(depth)))
+  end
+end
+
+test every_strategy_finds_the_winning_turn
+  g = _one_from_winning()
+  e = _engine()
+  for strategy in Strategy.Iterative..Strategy.Random
+    for depth in 1..4
+      e.options.strategy = strategy
+      e.options.threads = depth
+      e.reset_engine()
+      assert_eq(e.best_turn(g, depth, -1), _WINNING_TURN)
+      assert_eq(e.line.len, 1)
+    end
+  end
+  g.apply(_WINNING_TURN)
+  assert_eq(e.best_turn(g, 2, -1), NO_TURN)
+  assert_eq(e.line.len, 0)
+end
+
+test a_third_visit_is_a_draw_even_if_the_table_knows_the_position
+  # An ant and a beetle circling, up to the third time round.
+  g = _game("Base+ML;Draw;White[10];wB1;bB1 wB1-;wQ /wB1;bQ bB1\\;wA1 -wB1;bQ /bB1;wA1 -wQ;bB1 bQ;wA1 /wQ;bB1 wB1;wA1 -bB1;bB1 bQ/;wA1 -wQ;bB1 bQ;wA1 /wQ;bB1 wB1;wA1 -bB1;bB1 bQ/")
+  e = _engine()
+  e.best_turn(g, 1, -1)
+  s = e.searcher
+  s.table.resize(1)
+  s.table.advance()
+  s.begin(g, 3, 0, 0)
+  for _ in 0..6
+    s.board.undo()
+  end
+  key = s.board.position_key()
+  assert_eq(key, g.position_key())
+  s.negamax(2, -WIN, WIN)
+  assert_ne(s.table.probe(key), 0)
+  s.board.copy_game(g)
+  assert_eq(s.negamax(1, -WIN, WIN), 0)
+end
+
+test a_result_below_what_the_table_promised_is_an_upper_bound
+  g = _game("Base+MLP;InProgress;White[3];wS1;bG1 wS1-;wQ -wS1;bQ bG1-")
+  e = _engine()
+  e.best_turn(g, 1, -1)
+  s = e.searcher
+  s.table.resize(1)
+  s.table.advance()
+  s.begin(g, 3, 0, 0)
+  value = s.negamax(1, -WIN, WIN)
+  # A deeper search promised more, so nothing up to that was looked at closely.
+  s.table.store(g.position_key(), value + 50, 2, Bound.Lower, PASS)
+  s.table.advance()
+  s.negamax(1, value - 10, value + 100)
+  known = s.table.probe(g.position_key())
+  assert_eq(depth_of(known), 1)
+  assert_eq(bound_of(known), Bound.Upper)
+end
+
+test a_quiet_search_does_not_take_one_bad_noisy_turn_for_a_forced_loss
+  # Black can win at once with an ant, but the only noisy turns are the last beetle's.
+  g = _game("Base;InProgress;White[8];wS1;bS1 wS1-;wQ -wS1;bQ bS1-;wS2 wQ/;bG1 \\bQ;wB1 -wQ;bS2 bQ/;wB2 /wQ;bA1 bQ\\;wG1 wQ\\;bG2 /bQ;wG2 /wB2;bB1 bS2/")
+  e = _engine()
+  e.options.quiet_search = 1
+  e.best_turn(g, 2, -1)
+  for i in 0..e.steps.len
+    assert(!is_proven(e.steps[i].value))
+  end
+end
+
+test the_same_seed_gives_the_same_search_and_a_legal_line
+  g = _game("Base+MLP;InProgress;White[3];wS1;bG1 wS1-;wQ -wS1;bQ bG1-")
+  board = new_game(BASE)
+  list = vec_new(512)
+  first = _engine()
+  second = _engine()
+  first.options.seed = 3
+  second.options.seed = 3
+  # Whatever was searched before.
+  second.best_turn(_one_from_winning(), 3, -1)
+  second.reset_engine()
+  assert_eq(first.best_turn(g, 4, -1), second.best_turn(g, 4, -1))
+  assert_eq(first.nodes, second.nodes)
+  assert_eq(first.line.len, second.line.len)
+  assert(first.line.len >= 3)
+  board.copy_game(g)
+  for i in 0..first.line.len
+    assert_eq(first.line[i], second.line[i])
+    assert(board.play(first.line[i], list))
+  end
+end
+
+test a_time_limit_stops_the_search
+  g = new_game(BASE_MLP)
+  board = new_game(BASE_MLP)
+  list = vec_new(512)
+  e = _engine()
+  for strategy in Strategy.Iterative..Strategy.Random
+    for threads in 1..4
+      e.options.strategy = strategy
+      e.options.threads = threads
+      e.reset_engine()
+      e.best_turn(g, 0, 20000000)
+      assert(e.ns >= 20000000 && e.ns < 200000000)
+      # With no time at all there's still a legal turn.
+      board.copy_game(g)
+      assert(board.play(e.best_turn(g, 0, 0), list))
+      assert(e.steps.len <= 1)
+    end
+  end
+end
+
+test a_random_opening_is_a_useful_bug_and_then_the_queen
+  g = new_game(BASE_MLP)
+  e = _engine()
+  e.options.random_opening = 1
+  for seed in 0..20
+    e.options.seed = seed
+    g.reset(BASE_MLP)
+    for ply in 0..4
+      turn = e.best_turn(g, 1, -1)
+      assert_eq(kind(turn), Kind.Place)
+      bug = target(turn)
+      if ply < 2
+        assert(bug == Bug.Beetle || bug == Bug.Grasshopper || bug == Bug.Ladybug || bug == Bug.Pillbug)
+      else
+        assert_eq(bug, Bug.Queen)
+      end
+      g.apply(turn)
+    end
+  end
+end
+
+test searches_use_no_more_memory_once_warmed_up
+  g = _game("Base+MLP;InProgress;White[3];wS1;bG1 wS1-;wQ -wS1;bQ bG1-")
+  e = _engine()
+  e.options.quiet_search = 1
+  used = 0
+  for n in 0..3000
+    e.options.strategy = if n % 50 == 0 then Strategy.Mcts else n & 1 end
+    e.options.threads = 1 + (n % 8 == 0)
+    if n % 10 == 0
+      e.reset_engine()
+    end
+    e.best_turn(g, 1 + n % 3, -1)
+    # Memory is handed out front to back.
+    if n == 300
+      used = buf_alloc(8)
+    end
+  end
+  assert(buf_alloc(8) - used < 64)
+end

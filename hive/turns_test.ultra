@@ -1,0 +1,279 @@
+# Known counts, and positions set up by hand that random games would rarely reach. Cells are written as
+# `x,y`: steps east and south-west of the start.
+
+use ./hex
+use ./game
+use ./turns
+use ./perft
+
+io at (x: i64, y: i64) -> i64
+  return (START + 32 * y + x) & 1023
+end
+
+# The cells named by a string such as `0,0 -1,2`, in order.
+io cells (spec: ptr, out: vec)
+  vec_clear(out)
+  text = bytes_new(256)
+  bytes_push_slice(text, spec, str_len(spec))
+  from = 0
+  while from < text.len
+    comma = from + mem_find_u8(text[from..], ',')
+    space = mem_find_u8(text[comma..], ' ')
+    to = if space < 0 then text.len else comma + space end
+    vec_push(out, at(parse_i64(text[from..comma]), parse_i64(text[comma + 1..to])))
+    from = to + 1
+  end
+end
+
+# Puts a bug on the board without going through `Game`, so that tests can set up any position.
+io stack (g: @ptr(Game), cell: i64, bug: i64, color: i64)
+  below = g.tiles[cell]
+  if below == 0
+    g.toggle(cell)
+  elif tile_color(below) != color
+    n = 0
+    while g.top(tile_color(below), n) != cell
+      n += 1
+    end
+    g.top_count[tile_color(below)] -= 1
+    g.tops[tile_color(below) * 16 + n] = g.top(tile_color(below), g.top_count[tile_color(below)])
+  end
+  if below == 0 || tile_color(below) != color
+    g.tops[color * 16 + g.top_count[color]] = cell
+    g.top_count[color] += 1
+  end
+  if below != 0
+    g.buried[g.buried_count] = cell << 6 | below
+    g.buried_count += 1
+  end
+  g.tiles[cell] = new_tile(color, bug, 1)
+  g.heights[cell] += 1
+  if bug == Bug.Queen
+    g.queens[color] = cell
+  end
+end
+
+# A board with one kind of black bug on it, stacked where a cell is repeated, and black to move.
+io board (bug: i64, spec: ptr) -> @ptr(Game)
+  g = new_game(BASE_MLP)
+  list = vec_new(32)
+  cells(spec, list)
+  for i in 0..list.len
+    stack(g, list[i], bug, Color.Black)
+  end
+  g.turns[0] = PASS
+  g.ply = 1
+  return g
+end
+
+# Asserts that the moves of the bug on `from` go to exactly the cells in `spec`.
+io moves_to (g: @ptr(Game), from: ptr, spec: ptr)
+  want = vec_new(32)
+  cells(from, want)
+  start = want[0]
+  cells(spec, want)
+  vec_sort(want)
+  list = vec_new(256)
+  g.list_moves(list)
+  got = vec_new(32)
+  for i in 0..list.len
+    if origin(list[i]) == start
+      vec_push(got, target(list[i]))
+    end
+  end
+  vec_sort(got)
+  assert_eq(got.len, want.len)
+  for i in 0..got.len
+    assert_eq(got[i], want[i])
+  end
+end
+
+test every_cell_has_six_neighbors_that_lead_back
+  for h in 0..1024
+    for k in 0..6
+      n = neighbor(h, k)
+      assert_eq(neighbor(n, (k + 3) % 6), h)
+      assert_eq(neighbor(n, (k + 2) % 6), neighbor(h, (k + 1) % 6))
+      assert(n != h && touches(h, n))
+    end
+  end
+end
+
+test perft_matches_the_published_counts
+  list = vec_new(4096)
+  base = new_game(BASE)
+  mlp = new_game(BASE_MLP)
+  assert_eq(base.perft(1, list), 4)
+  assert_eq(base.perft(2, list), 96)
+  assert_eq(base.perft(3, list), 1440)
+  assert_eq(base.perft(4, list), 21600)
+  assert_eq(base.perft(5, list), 516240)
+  assert_eq(mlp.perft(1, list), 7)
+  assert_eq(mlp.perft(2, list), 294)
+  assert_eq(mlp.perft(3, list), 6678)
+  assert_eq(mlp.perft(4, list), 151686)
+  assert_eq(mlp.perft(5, list), 5427108)
+end
+
+test bugs_enter_beside_friends_only
+  g = new_game(BASE)
+  for i in 0..16
+    g.hands[i] = i % 8 == Bug.Queen
+  end
+  stack(g, at(0, 0), Bug.Queen, Color.White)
+  stack(g, at(1, 0), Bug.Queen, Color.Black)
+  g.turns[0] = PASS
+  g.turns[1] = PASS
+  g.ply = 2
+  list = vec_new(32)
+  g.list_turns(list)
+  vec_sort(list)
+  want = vec_new(8)
+  vec_push(want, place(Bug.Queen, at(-1, -1)))
+  vec_push(want, place(Bug.Queen, at(-1, 0)))
+  vec_push(want, place(Bug.Queen, at(0, 1)))
+  vec_sort(want)
+  assert_eq(list.len, 3)
+  for i in 0..3
+    assert_eq(list[i], want[i])
+  end
+end
+
+test pinned_bugs_hold_the_hive_together
+  g = board(Bug.Queen, "0,0 0,1 1,0 2,1 1,2 2,2 -1,0 -2,0 3,1")
+  g.find_pinned()
+  pinned = 0
+  for h in 0..1024
+    pinned += g.pinned.has(h)
+  end
+  assert_eq(pinned, 2)
+  assert(g.pinned.has(at(-1, 0)))
+  assert(g.pinned.has(at(2, 1)))
+end
+
+test a_crawl_needs_exactly_one_side_filled
+  for around in 0..64
+    open = crawls(around)
+    for i in 0..6
+      left = bit(around, (i + 5) % 6)
+      right = bit(around, (i + 1) % 6)
+      assert_eq(bit(open, i), !bit(around, i) && left != right)
+    end
+  end
+end
+
+test grasshoppers_jump_to_the_first_gap
+  g = board(Bug.Grasshopper, "0,0 0,1 0,3 1,0 2,0 1,1")
+  moves_to(g, "0,0", "0,2 3,0 2,2")
+end
+
+test beetles_cant_pass_between_taller_stacks
+  g = board(Bug.Beetle, "0,0 0,0 -1,-1 -1,-1 0,1 0,1 0,-1 0,-1 0,-1 1,0 1,0 1,1 1,1 1,1")
+  moves_to(g, "0,0", "-1,-1 0,-1 0,1 1,1")
+end
+
+test spiders_crawl_exactly_three
+  outside = board(Bug.Spider, "-1,-1 0,0 2,0 0,1 3,1 1,2 2,2 3,2")
+  moves_to(outside, "-1,-1", "0,2 1,-1 1,1 2,1")
+  inside = board(Bug.Spider, "1,1 0,0 2,0 0,1 3,1 1,2 2,2 3,2")
+  moves_to(inside, "1,1", "-1,-1 0,-1 1,-1 2,-1")
+end
+
+test ants_crawl_anywhere_they_fit
+  g = board(Bug.Ant, "-1,-1 0,0 0,1 2,1 1,2 2,2")
+  moves_to(g, "-1,-1", "0,-1 -1,0 1,0 2,0 -1,1 3,1 0,2 3,2 1,3 2,3 3,3")
+end
+
+test mosquitoes_copy_their_neighbors_but_not_each_other
+  g = board(Bug.Mosquito, "0,0 1,1")
+  moves_to(g, "0,0", "")
+  stack(g, at(0, 1), Bug.Ant, Color.Black)
+  stack(g, at(1, 1), Bug.Beetle, Color.Black)
+  stack(g, at(1, 0), Bug.Grasshopper, Color.Black)
+  moves_to(g, "0,0", "-1,0 -1,1 0,-1 0,1 0,2 1,-1 1,0 1,1 1,2 2,0 2,1 2,2")
+end
+
+test ladybugs_take_two_steps_on_top_and_one_down
+  g = board(Bug.Ladybug, "2,3 0,0 0,1 2,1 1,2 2,2")
+  moves_to(g, "2,3", "-1,0 1,0 2,0 -1,1 1,1 3,1 0,2 3,2 1,3 3,3")
+end
+
+# A black pillbug at 1,1 among white beetles, black to move, so that only throws move the beetles.
+io thrower (spec: ptr) -> @ptr(Game)
+  g = board(Bug.Pillbug, "1,1")
+  list = vec_new(32)
+  cells(spec, list)
+  for i in 0..list.len
+    stack(g, list[i], Bug.Beetle, Color.White)
+  end
+  return g
+end
+
+test pillbugs_throw_lone_neighbors_past_anything_but_a_gate
+  open = thrower("0,0 0,0 2,2 2,2 0,1 1,2")
+  moves_to(open, "1,2", "1,0 2,1")
+  moves_to(open, "0,1", "1,0 2,1")
+  moves_to(open, "0,0", "")
+  # 1,2 can't get up between two taller stacks.
+  no_way_up = thrower("0,0 2,2 2,2 0,1 0,1 1,2")
+  moves_to(no_way_up, "0,0", "1,0 2,1")
+  moves_to(no_way_up, "1,2", "")
+  # Nor can anything get down to 2,1.
+  no_way_down = thrower("0,0 2,2 2,2 1,0 1,0")
+  moves_to(no_way_down, "0,0", "0,1 1,2")
+end
+
+test the_third_time_a_position_comes_up_is_a_draw
+  g = new_game(BASE)
+  back = array i64 4
+  back[0] = move(at(-1, -1), at(-1, 0))
+  back[1] = move(at(1, 1), at(1, 0))
+  back[2] = move(at(-1, 0), at(-1, -1))
+  back[3] = move(at(1, 0), at(1, 1))
+  g.apply(place(Bug.Spider, at(0, 0)))
+  g.apply(place(Bug.Queen, at(-1, -1)))
+  g.apply(place(Bug.Queen, at(1, 1)))
+  for i in 0..8
+    assert_eq(g.outcome(), Outcome.Open)
+    g.apply(back[i % 4])
+  end
+  assert_eq(g.outcome(), Outcome.Draw)
+  last = g.undo()
+  assert_eq(g.outcome(), Outcome.Open)
+  g.apply(last)
+  assert_eq(g.outcome(), Outcome.Draw)
+end
+
+test a_queen_is_lost_exactly_when_all_six_neighbors_are_filled
+  g = new_game(BASE)
+  for rings in 0..4096
+    g.reset(BASE)
+    for color in 0..2
+      queen = at(6 * color - 3, 0)
+      stack(g, queen, Bug.Queen, color)
+      g.hands[color * 8 + Bug.Queen] = 0
+      for i in 0..6
+        if bit(rings, 6 * color + i)
+          stack(g, neighbor(queen, i), Bug.Ant, Color.White)
+        end
+      end
+    end
+    white = (rings & 63) == 63
+    black = rings >> 6 == 63
+    want = if white && black then Outcome.Draw elif white then Outcome.BlackWins elif black then Outcome.WhiteWins else Outcome.Open end
+    assert_eq(g.outcome(), want)
+  end
+end
+
+test the_same_board_is_a_different_position_with_other_bugs_in_hand
+  keys = vec_new(8)
+  g = new_game(BASE)
+  for expansions in 0..8
+    g.reset(expansions)
+    g.apply(place(Bug.Spider, START))
+    for i in 0..keys.len
+      assert_ne(keys[i], g.position_key())
+    end
+    vec_push(keys, g.position_key())
+  end
+end

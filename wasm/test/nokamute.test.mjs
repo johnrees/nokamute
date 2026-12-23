@@ -1,4 +1,4 @@
-// Tests of the built package: run wasm/build.sh, then `bun test wasm` or `node --test wasm/test/*.test.mjs`.
+// Tests of the built package: run wasm/build.sh, then `bun test ./wasm/test` or `node --test wasm/test/*.test.mjs`.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
@@ -40,6 +40,7 @@ test("answers the protocol", () => {
     assert.ok(openings.includes(uhp(`bestmove ${limit}`)), limit);
   }
 
+  assert.doesNotMatch(uhp("options"), /NumThreads/);
   assert.equal(uhp("options get TableSizeMiB"), "TableSizeMiB;int;8;100;1;256");
   assert.equal(uhp("options set TableSizeMiB 2"), "TableSizeMiB;int;2;100;1;256");
   for (const bad of ["fdjskl", "get fakeoption", "set TableSizeMiB 0", "set TableSizeMiB 500"]) {
@@ -64,23 +65,62 @@ test("replays hundreds of random turns and their game strings", () => {
   }
 });
 
-test("takes Unicode and input larger than the module's memory", () => {
+test("takes Unicode, and commands of up to 64 KiB", () => {
   assert.equal(uhp("play ünïcödé🐝"), "invalidmove ünïcödé🐝");
-  const before = memory.buffer.byteLength;
-  assert.match(uhp("é".repeat(before)), /^err/);
-  assert.ok(memory.buffer.byteLength > before);
+  const longest = `play ${"é".repeat(32765)}x`; // 65536 bytes
+  assert.match(uhp(longest), /^invalidmove é/);
+  assert.equal(uhp(`${longest}x`), "err command longer than 65536 bytes");
+  assert.equal(uhp("x".repeat(10_000_000)), "err command longer than 65536 bytes");
   assert.match(uhp("info"), /^id nokamute/);
 });
 
-test("answers malformed UTF-8 sent straight to the module", async () => {
-  const engine = (await fresh()).initSync({ module: bytes });
-  const session = engine.nokamute_open(0n);
-  const buffer = engine.blood_alloc(64, 1);
-  new Uint8Array(engine.memory.buffer).set([0xff], buffer);
-  const length = engine.nokamute_command(session, buffer, 1);
-  engine.nokamute_read(session, buffer, length);
-  const reply = new TextDecoder().decode(new Uint8Array(engine.memory.buffer, buffer, length));
-  assert.equal(reply, "err encoding");
+// A minute, as Bun would give up after five seconds.
+test("uses no more memory for 100,000 more commands", { timeout: 60_000 }, () => {
+  const { state } = playRandomly(60, 3);
+  const commands = [
+    "info",
+    `newgame ${state}`,
+    "validmoves",
+    "bestmove depth 1",
+    "pv",
+    `play ${uhp("bestmove depth 1")}`,
+    "undo",
+    "options",
+    "newgame Base",
+    "play wS1",
+    "pass",
+    "play nonsense",
+    "bestmove depth 0",
+    "newgame Nonsense",
+    "nonsense",
+    "x".repeat(70_000),
+  ];
+  const run = (calls) => {
+    for (let call = 0; call < calls; call++) uhp(commands[call % commands.length]);
+  };
+  // Deeper searches, the first of them with the engine started afresh.
+  const deepen = () => {
+    uhp("options set TableSizeMiB 8");
+    uhp(`newgame ${state}`);
+    for (let search = 0; search < 20; search++) uhp("bestmove depth 3");
+  };
+  run(10 * commands.length);
+  deepen();
+  const size = memory.buffer.byteLength;
+  run(100_000);
+  deepen();
+  assert.equal(memory.buffer.byteLength, size);
+});
+
+test("starts a new session after the engine traps", async () => {
+  const glue = await fresh();
+  const { memory } = glue.initSync({ module: bytes });
+  glue.uhp("newgame Base");
+  // Every pointer in the module now leads nowhere.
+  new Uint8Array(memory.buffer).fill(0xff);
+  assert.throws(() => glue.uhp("validmoves"), /nokamute engine failed: /);
+  assert.match(glue.uhp("validmoves"), /^err/);
+  assert.equal(glue.uhp("newgame Base"), "Base;NotStarted;White[1]");
 });
 
 test("loads from each kind of input, once", async (t) => {
@@ -114,23 +154,4 @@ test("loads from each kind of input, once", async (t) => {
   await assert.rejects(glue.default(new Response("", { status: 404 })), /404/);
   await glue.default(bytes);
   assert.equal(initSync({ module: bytes }).memory, memory);
-});
-
-test("starts a new session after the engine traps", async (t) => {
-  const Instance = WebAssembly.Instance;
-  let sabotage = false;
-  // A handle the module never issued makes it trap for real.
-  t.mock.method(WebAssembly, "Instance", function (module, imports) {
-    const { exports } = new Instance(module, imports);
-    const command = (session, ...rest) => exports.nokamute_command(sabotage ? 1n : session, ...rest);
-    return { exports: { ...exports, nokamute_command: command } };
-  });
-  const glue = await fresh();
-  glue.initSync({ module: bytes });
-  glue.uhp("newgame Base");
-  sabotage = true;
-  assert.throws(() => glue.uhp("validmoves"), /nokamute engine failed: .*Blood trap kind \d+/);
-  sabotage = false;
-  assert.match(glue.uhp("validmoves"), /^err/);
-  assert.equal(glue.uhp("newgame Base"), "Base;NotStarted;White[1]");
 });

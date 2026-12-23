@@ -4,6 +4,9 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
+// The same seed for both, so that both search the same tree.
+crypto.getRandomValues = (seed) => seed.fill(typeof seed[0] === "bigint" ? 1n : 1);
+
 const load = async (dir) => {
   const glue = await import(new URL("nokamute.js", dir).href);
   glue.initSync({ module: await readFile(new URL("nokamute_bg.wasm", dir)) });
