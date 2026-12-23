@@ -118,7 +118,7 @@ io _script (argv: Vec<bytes>) -> bytes
     _quote(s, argv[i])
   end
   _text(s, "<\"$d/i\" >\"$d/o\" ) >/dev/null &\ne=$!\n")
-  _text(s, "( while kill -0 $PPID && kill -0 $e; do sleep 1; done; kill -9 $e ) >/dev/null 2>&1 &\n")
+  _text(s, "( while kill -0 $e; do kill -0 $PPID || kill -9 $e; sleep 1; done ) >/dev/null 2>&1 &\n")
   _text(s, "echo \"$e $d\"\n")
   return s
 end

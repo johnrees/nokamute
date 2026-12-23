@@ -193,7 +193,7 @@ io _deepen (e: Engine, g: @ptr(Game), limit: i64)
   while depth <= limit
     began = clock_ns()
     before = s.nodes
-    best = if o.strategy == Strategy.Mtdf then e._close_in(depth) else e._search_around(depth) end
+    best = if o.strategy == Strategy.Mtdf then e._close_in(depth) else e.search_around(depth) end
     if s.stopped
       break
     end
@@ -217,7 +217,7 @@ end
 
 # Searches one depth in a single pass, or in two when a narrow window around the last value missed. Sets
 # `e.value` and returns the best turn.
-io _search_around (e: Engine, depth: i64) -> i64
+io search_around (e: Engine, depth: i64) -> i64
   s = e.searcher
   margin = e.options.aspiration_window
   low = max(e.value - margin, -WIN)
@@ -227,7 +227,7 @@ io _search_around (e: Engine, depth: i64) -> i64
   if margin > 0 && depth > 1
     value = s.search_root(depth, low, high)
   end
-  if value <= low || value >= high
+  if !s.stopped && (value <= low || value >= high)
     value = s.search_root(depth, -WIN, WIN)
   end
   if !s.stopped

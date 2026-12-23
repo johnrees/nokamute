@@ -224,6 +224,22 @@ test a_time_limit_stops_the_search
   end
 end
 
+test a_search_stopped_in_a_narrow_window_does_not_start_a_wide_one
+  g = _one_from_winning()
+  e = _engine()
+  e.options.aspiration_window = 1
+  s = e.searcher
+  s.begin(g, 3, 0, 0)
+  # The first node is the one that notices.
+  s.nodes = 255
+  e.value = 50
+  e.stop.fire()
+  e.search_around(2)
+  assert(s.stopped)
+  # Stopping leaves the turn on the board, and only the one.
+  assert_eq(s.board.ply, g.ply + 1)
+end
+
 test a_random_opening_is_a_useful_bug_and_then_the_queen
   g = new_game(BASE_MLP)
   e = _engine()
