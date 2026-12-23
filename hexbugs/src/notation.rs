@@ -318,10 +318,17 @@ impl GameState {
         Ok(game)
     }
 
-    pub fn apply_untrusted(&mut self, m: Turn) -> Result<()> {
+    // All valid moves, which is none once the game is over.
+    fn legal_moves(&self) -> Vec<Turn> {
         let mut moves = Vec::new();
-        self.generate_moves(&mut moves);
-        if !moves.contains(&m) {
+        if self.get_winner().is_none() {
+            self.generate_moves(&mut moves);
+        }
+        moves
+    }
+
+    pub fn apply_untrusted(&mut self, m: Turn) -> Result<()> {
+        if !self.legal_moves().contains(&m) {
             return Err(UhpError::InvalidMove("That is not a valid move".to_string()));
         }
         self.apply(m);
@@ -341,10 +348,8 @@ impl GameState {
     }
 
     pub fn valid_moves(&self) -> String {
-        let mut moves = Vec::new();
-        self.generate_moves(&mut moves);
         let mut out = String::new();
-        for m in moves {
+        for m in self.legal_moves() {
             out.push_str(&self.to_move_string(m));
             out.push(';');
         }
@@ -359,6 +364,18 @@ impl GameState {
 mod tests {
     use super::*;
     use rand::prelude::IndexedRandom;
+
+    #[test]
+    fn test_no_moves_after_game_over() {
+        let mut game = GameState::from_game_string(
+            r"Base;WhiteWins;Black[8];wS1;bS1 wS1-;wQ -wS1;bQ bS1/;wG1 -wQ;bG1 \bQ;wG1 bQ\;bG2 bQ/;wA1 wQ\;bA1 bG2/;wA1 bG2\;bA1 \bG2;wQ \wS1;bA1 bG2/;wQ /bG1",
+        )
+        .unwrap();
+        assert_eq!("WhiteWins", game.game_state_string());
+        assert_eq!("", game.valid_moves());
+        let m = game.from_move_string(r"bA1 \bG2").unwrap();
+        assert!(game.apply_untrusted(m).is_err());
+    }
 
     #[test]
     fn test_move_string_round_trip() {
