@@ -1,0 +1,467 @@
+# A Universal Hive Protocol engine: one command in, one reply out.
+# https://github.com/jonthysell/Mzinga/wiki/UniversalHiveProtocol
+
+use ../hive/game
+use ../hive/notation
+use ../search/engine
+
+# The longest search that can be asked for, so that a deadline can't overflow.
+const _MAX_SECONDS = 1000000000
+
+# In the order `options` lists them.
+enum Setting { Aggression, BackgroundPondering, NumThreads, RandomOpening, TableSizeMiB, Verbose }
+
+const _SETTING_NAMES = [
+  "Aggression", "BackgroundPondering", "NumThreads", "RandomOpening", "TableSizeMiB", "Verbose"
+]
+
+struct Server
+  engine: Engine
+  defaults: Options
+  game: @ptr(Game)
+  # `newgame` reads into this one, so that a game string it refuses leaves the game as it was.
+  spare: @ptr(Game)
+  started: i64
+  # Whether nothing has changed the game since the last `bestmove`, so that `pv` still applies.
+  pv_current: i64
+  # What `NumThreads` allows, or zero where there are no thread options.
+  cores: i64
+  # Working memory for listing turns.
+  list: vec
+  # The limit the last `bestmove` asked for.
+  depth: i64
+  ns: i64
+end
+
+# A server without thread options, as in WebAssembly.
+io new_server (options: Options) -> Server
+  s = alloc Server
+  s.engine = new_engine(options)
+  s.defaults = default_options()
+  s.game = new_game(BASE)
+  s.spare = new_game(BASE)
+  s.list = vec_new(1024)
+  return s
+end
+
+# A server for a native build, which has thread options too.
+io native_server (options: Options) -> Server
+  s = new_server(options)
+  s.cores = cpu_count()
+  return s
+end
+
+# Runs one command and appends the reply to `out`, `ok` line included. True means `exit`, which gets no reply.
+# Never allocates once warmed up.
+io command (s: Server, line: ptr, len: i64, out: bytes) -> b1
+  from = _spaces(line, len)
+  to = len
+  while to > from && _is_space(ptr_read_u8(line, to - 1))
+    to -= 1
+  end
+  text = line + from
+  n = to - from
+  word = find_byte(text, n, ' ')
+  if text_is(text, word, "exit")
+    return 1
+  end
+  skip = min(word + 1, n)
+  if s._run(text, word, text + skip, n - skip, out)
+    bytes_push_u8(out, '\n')
+  end
+  bytes_push(out, "ok\n")
+  return 0
+end
+
+io _is_space (c: i64) -> b1
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12
+end
+
+# How many bytes of whitespace the text starts with.
+io _spaces (p: ptr, n: i64) -> i64
+  i = 0
+  while i < n && _is_space(ptr_read_u8(p, i))
+    i += 1
+  end
+  return i
+end
+
+# Appends the reply to a command. True if its last line still needs ending.
+io _run (s: Server, name: ptr, len: i64, args: ptr, n: i64, out: bytes) -> b1
+  match name len
+    "info" => bytes_push(out, "id nokamute 2.0.0\nMosquito;Ladybug;Pillbug")
+    "newgame" => s._new_game(args, n, out)
+    "validmoves" =>
+      if s._started(out)
+        s.game.push_valid_moves(out, s.list)
+      end
+    "play" => s._play(args, n, out)
+    "pass" => s._play("pass", 4, out)
+    "bestmove" => s._best_move(args, n, out)
+    "pv" => return s._push_pv(out)
+    "undo" => s._undo(args, n, out)
+    "options" => s._options(args, n, out)
+    _ => push_error(out, "UnrecognizedCommand", name, len)
+  end
+  return 1
+end
+
+io _started (s: Server, out: bytes) -> b1
+  if !s.started
+    bytes_push(out, "err GameNotStarted")
+  end
+  return s.started
+end
+
+io _engine_error (out: bytes, message: ptr)
+  push_error(out, "EngineError", message, str_len(message))
+end
+
+io _new_game (s: Server, args: ptr, n: i64, out: bytes)
+  s.pv_current = 0
+  text = args
+  len = n
+  if n == 0
+    text = "Base"
+    len = 4
+  end
+  if s.spare.read_game(text, len, s.list, out)
+    old = s.game
+    s.game = s.spare
+    s.spare = old
+    s.started = 1
+    s.game.push_game_string(out)
+  end
+end
+
+io _play (s: Server, text: ptr, n: i64, out: bytes)
+  s.pv_current = 0
+  if s._started(out) && s.game.play_move(text, n, s.list, out)
+    s.game.push_game_string(out)
+  end
+end
+
+io _undo (s: Server, args: ptr, n: i64, out: bytes)
+  s.pv_current = 0
+  if !s._started(out)
+    return 0
+  end
+  count = if n == 0 then 1 else _number(args, n) end
+  if count < 0
+    push_error(out, "UnrecognizedCommand", args, n)
+  elif count > s.game.ply
+    bytes_push(out, "err TooManyUndos")
+  else
+    for _ in 0..count
+      s.game.undo()
+    end
+    s.game.push_game_string(out)
+  end
+end
+
+io _best_move (s: Server, args: ptr, n: i64, out: bytes)
+  if !s._started(out)
+    return 0
+  end
+  if s.game.outcome() != Outcome.Open
+    _engine_error(out, "the game is already over")
+    return 0
+  end
+  if !s._read_limit(args, n, out)
+    return 0
+  end
+  turn = s.engine.best_turn(s.game, s.depth, s.ns)
+  s.pv_current = 1
+  s.game.push_move(if turn == NO_TURN then PASS else turn end, out)
+end
+
+# The turns the last search expects, one to a line, each named from the board the ones before it lead to.
+io _push_pv (s: Server, out: bytes) -> b1
+  if !s._started(out)
+    return 1
+  end
+  if !s.pv_current
+    _engine_error(out, "game changed since last engine move")
+    return 1
+  end
+  line = s.engine.line
+  for i in 0..line.len
+    s.game.push_move(line[i], out)
+    bytes_push_u8(out, '\n')
+    s.game.apply(line[i])
+  end
+  for _ in 0..line.len
+    s.game.undo()
+  end
+  return 0
+end
+
+# An optional `+` and then digits, or -1. It's an unsigned number that stops at the largest `i64`.
+io _number (p: ptr, n: i64) -> i64
+  first = if n > 1 && ptr_read_u8(p, 0) == '+' then 1 else 0 end
+  if first == n
+    return -1
+  end
+  value = 0
+  for i in first..n
+    digit = ptr_read_u8(p, i) - '0'
+    # Past this, another digit doesn't fit even unsigned.
+    if digit < 0 || digit > 9 || ugt(value, 1844674407370955161) || (value == 1844674407370955161 && digit > 5)
+      return -1
+    end
+    value = value * 10 + digit
+  end
+  return if value < 0 then 9223372036854775807 else value end
+end
+
+# `nnn[.nnn]` seconds in nanoseconds, or -1.
+io _seconds (p: ptr, n: i64) -> i64
+  dot = find_byte(p, n, '.')
+  seconds = _number(p, dot)
+  if seconds < 0
+    return -1
+  end
+  ns = 0
+  if dot < n
+    len = n - dot - 1
+    if len > 9
+      return -1
+    end
+    ns = _number(p + dot + 1, len)
+    if ns < 0
+      return -1
+    end
+    for _ in len..9
+      ns *= 10
+    end
+  end
+  return min(seconds, _MAX_SECONDS) * 1000000000 + ns
+end
+
+# `hh:mm:ss` in nanoseconds, or -1.
+io _clock (p: ptr, n: i64) -> i64
+  seconds = 0
+  parts = 0
+  at = 0
+  while at <= n
+    len = find_byte(p + at, n - at, ':')
+    part = _number(p + at, len)
+    if part < 0
+      return -1
+    end
+    seconds = min(seconds * 60 + min(part, _MAX_SECONDS), _MAX_SECONDS)
+    parts += 1
+    at += len + 1
+  end
+  return if parts == 3 then seconds * 1000000000 else -1 end
+end
+
+io _read_depth (s: Server, word: ptr, len: i64, args: ptr, n: i64, out: bytes) -> b1
+  depth = _number(word, len)
+  if depth < 0 || depth > 255
+    push_error(out, "UnrecognizedCommand", args, n)
+  elif depth == 0
+    _engine_error(out, "depth must be positive")
+  else
+    s.depth = depth
+    return 1
+  end
+  return 0
+end
+
+# Reads the arguments of `bestmove` into `s.depth` and `s.ns`.
+io _read_limit (s: Server, args: ptr, n: i64, out: bytes) -> b1
+  s.depth = 0
+  s.ns = -1
+  verb = find_byte(args, n, ' ')
+  if verb < n
+    first = args + verb + 1
+    rest = n - verb - 1
+    len = find_byte(first, rest, ' ')
+    # Negative without a second word.
+    left = rest - len - 1
+    second = first + len + 1
+    if left < 0 || find_byte(second, left, ' ') == left
+      if text_is(args, verb, "depthorseconds")
+        if !s._read_depth(first, len, args, n, out)
+          return 0
+        end
+        if left >= 0
+          s.ns = _seconds(second, left)
+        end
+      elif left < 0
+        match args verb
+          "depth" => return s._read_depth(first, len, args, n, out)
+          "time" => s.ns = _clock(first, len)
+          "seconds" => s.ns = _seconds(first, len)
+          _ => 0
+        end
+      end
+    end
+  end
+  if s.ns < 0
+    push_error(out, "UnrecognizedCommand", args, n)
+  end
+  return s.ns >= 0
+end
+
+io _options (s: Server, args: ptr, len: i64, out: bytes)
+  lead = _spaces(args, len)
+  text = args + lead
+  n = len - lead
+  if n == 0
+    for setting in 0..6
+      if s._offers(setting)
+        if setting > 0
+          bytes_push_u8(out, '\n')
+        end
+        s._push_option(setting, out)
+      end
+    end
+    return 0
+  end
+  verb = find_byte(text, n, ' ')
+  if verb < n
+    name = text + verb + 1
+    rest = n - verb - 1
+    end_of_name = find_byte(name, rest, ' ')
+    if text_is(text, verb, "get") && end_of_name == rest
+      setting = s._find_setting(name, rest, out)
+      if setting >= 0
+        s._push_option(setting, out)
+      end
+      return 0
+    end
+    value = name + end_of_name + 1
+    left = rest - end_of_name - 1
+    if text_is(text, verb, "set") && left >= 0 && find_byte(value, left, ' ') == left
+      setting = s._find_setting(name, end_of_name, out)
+      if setting >= 0 && s._set_option(setting, value, left, out)
+        s._push_option(setting, out)
+      end
+      return 0
+    end
+  end
+  push_error(out, "UnrecognizedCommand", text, n)
+end
+
+io _offers (s: Server, setting: i64) -> b1
+  return s.cores > 0 || (setting != Setting.BackgroundPondering && setting != Setting.NumThreads)
+end
+
+io _find_setting (s: Server, name: ptr, len: i64, out: bytes) -> i64
+  for setting in 0..6
+    if str_eq(name, len, _SETTING_NAMES[setting].ptr, _SETTING_NAMES[setting].len) && s._offers(setting)
+      return setting
+    end
+  end
+  push_error(out, "InvalidOption", name, len)
+  return -1
+end
+
+# `Name;int;current;default;min;max` or `Name;bool;current;default`.
+io _push_option (s: Server, setting: i64, out: bytes)
+  now = s.engine.options
+  default = s.defaults
+  bytes_push(out, _SETTING_NAMES[setting])
+  match setting Setting
+    Aggression => _push_int(out, now.aggression, default.aggression, 5)
+    BackgroundPondering => _push_bool(out, now.background_pondering, default.background_pondering)
+    NumThreads => _push_int(out, if now.threads == 0 then s.cores else now.threads end, s.cores, s.cores)
+    RandomOpening => _push_bool(out, now.random_opening, default.random_opening)
+    TableSizeMiB => _push_int(out, now.table_mib, default.table_mib, 256)
+    Verbose => _push_bool(out, now.verbose, default.verbose)
+  end
+end
+
+io _push_int (out: bytes, now: i64, default: i64, max: i64)
+  bytes_push(out, ";int;")
+  bytes_push_i64(out, now)
+  bytes_push_u8(out, ';')
+  bytes_push_i64(out, default)
+  bytes_push(out, ";1;")
+  bytes_push_i64(out, max)
+end
+
+io _push_bool (out: bytes, now: i64, default: i64)
+  if now
+    bytes_push(out, ";bool;True")
+  else
+    bytes_push(out, ";bool;False")
+  end
+  if default
+    bytes_push(out, ";True")
+  else
+    bytes_push(out, ";False")
+  end
+end
+
+# A number from 1 to `max`, or 0 for anything else.
+io _read_count (value: ptr, len: i64, max: i64, out: bytes) -> i64
+  n = _number(value, len)
+  if n < 1 || n > max
+    push_error(out, "InvalidOption", value, len)
+    return 0
+  end
+  return n
+end
+
+# 1 for `True`, 0 for `False`, -1 for anything else.
+io _read_bool (value: ptr, len: i64, out: bytes) -> i64
+  match value len
+    "True" => return 1
+    "False" => return 0
+    _ => push_error(out, "InvalidOption", value, len)
+  end
+  return -1
+end
+
+# Changes a setting, which starts the engine afresh.
+io _set_option (s: Server, setting: i64, value: ptr, len: i64, out: bytes) -> b1
+  options = s.engine.options
+  match setting Setting
+    Aggression =>
+      n = _read_count(value, len, 5, out)
+      if n == 0
+        return 0
+      end
+      options.aggression = n
+    BackgroundPondering =>
+      on = _read_bool(value, len, out)
+      if on < 0
+        return 0
+      end
+      # Only an iterative search can ponder.
+      if options.strategy == Strategy.Mcts || options.strategy == Strategy.Random
+        _engine_error(out, "Unexpected config")
+        return 0
+      end
+      options.background_pondering = on
+    NumThreads =>
+      n = _read_count(value, len, s.cores, out)
+      if n == 0
+        return 0
+      end
+      options.threads = n
+    RandomOpening =>
+      on = _read_bool(value, len, out)
+      if on < 0
+        return 0
+      end
+      options.random_opening = on
+    TableSizeMiB =>
+      n = _read_count(value, len, 256, out)
+      if n == 0
+        return 0
+      end
+      options.table_mib = n
+    Verbose =>
+      on = _read_bool(value, len, out)
+      if on < 0
+        return 0
+      end
+      options.verbose = on
+  end
+  reset_engine(s.engine)
+  return 1
+end

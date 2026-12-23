@@ -1,0 +1,351 @@
+# A game in progress: the board, both hands, and the history needed to take turns back.
+
+use ./hex
+
+enum Color { White, Black }
+enum Bug { Queen, Grasshopper, Spider, Ant, Beetle, Mosquito, Ladybug, Pillbug }
+enum Outcome { Open, WhiteWins, BlackWins, Draw }
+enum Kind { None, Place, Move, Pass }
+
+const BUGS = 8
+# Bugs a side in the full game.
+const MAX_BUGS = 14
+# How many of each bug a player owns in the full game.
+const FULL_HAND = [1, 3, 2, 3, 2, 1, 1, 1]
+
+# Which expansion bugs are in play, as a bit each.
+const MOSQUITO = 1
+const LADYBUG = 2
+const PILLBUG = 4
+const BASE = 0
+const BASE_MLP = 7
+
+# A game that lasts this long is a draw.
+const MAX_PLY = 4096
+
+# A turn is a number: its kind in bits 0-1, then the cell it starts from or places on, then the cell it ends
+# on or the bug it places. Zero is no turn at all.
+const TURN_BITS = 22
+const NO_TURN = 0
+const PASS = 3
+
+fn place (bug: 0..7, at: 0..1023) -> i64
+  return Kind.Place | at << 2 | bug << 12
+end
+
+fn move (from: 0..1023, to: 0..1023) -> i64
+  return Kind.Move | from << 2 | to << 12
+end
+
+fn kind (turn: i64) -> 0..3
+  return turn & 3
+end
+
+# The cell a move starts from, or the one a bug is placed on.
+fn origin (turn: i64) -> 0..1023
+  return turn >> 2 & 1023
+end
+
+# The cell a move ends on, or the bug placed.
+fn target (turn: i64) -> 0..1023
+  return turn >> 12 & 1023
+end
+
+# The visible bug on a cell, as a byte: color in bit 5, bug in bits 2-4, and in bits 0-1 which of the player's
+# bugs of that kind it is, from 1. Zero is an empty cell.
+fn new_tile (color: 0..1, bug: 0..7, number: 1..3) -> 0..63
+  return color << 5 | bug << 2 | number
+end
+
+fn tile_color (t: 0..63) -> 0..1
+  return t >> 5
+end
+
+fn tile_bug (t: 0..63) -> 0..7
+  return t >> 2 & 7
+end
+
+fn tile_number (t: 0..63) -> 0..3
+  return t & 3
+end
+
+@repr(C)
+struct Game
+  tiles: [u8; 1024]
+  heights: [u8; 1024]
+  # Which neighbors of each cell are filled, as a bit per clockwise position.
+  around: [u8; 1024]
+  # Gaps enclosed by the hive. Counting the empty hive as one makes the sums below come out.
+  holes: i64
+  # How many of each bug are left to place, by color and bug.
+  hands: [u8; 16]
+  # Where each queen is, or `START` until she's placed.
+  queens: [u16; 2]
+  # The cells whose top bug belongs to each player.
+  tops: [u16; 32]
+  top_count: [u8; 2]
+  # Bugs with another one on top, as a cell and a tile. For any one cell they run from the bottom up.
+  buried: [u16; 8]
+  buried_count: i64
+  expansions: i64
+  hash: i64
+  ply: i64
+  turns: [u32; MAX_PLY]
+  # The hash after each turn, for spotting repeated positions.
+  hashes: [i64; MAX_PLY]
+
+  # Working memory for `turns.ultra`, here so that listing turns never allocates.
+  pinned: HexSet
+  seen: HexSet
+  crossed: HexSet
+  thrown: HexSet
+  # When `find_pinned` first saw each cell. Numbering never starts over, so old numbers mean "not yet".
+  order: [i64; 1024]
+  last_order: i64
+end
+
+# Scrambles a number into a random-looking one.
+fn mix (x: i64) -> i64
+  a = (x ^ ushr(x, 30)) * -4658895280553007687
+  b = (a ^ ushr(a, 27)) * -7723592293110705685
+  return b ^ ushr(b, 31)
+end
+
+# A random-looking word for a bug standing at a height on a cell.
+fn _zobrist (at: 0..1023, color: 0..1, bug: 0..7, height: 0..7) -> i64
+  return mix((at << 7 | color << 6 | bug << 3 | height) * -7046029254386353131)
+end
+
+# The same board with the other player to move is a different position.
+const _TURN_KEY = 0x26c11b626b105b7c
+
+io new_game (expansions: 0..7) -> @ptr(Game)
+  g: @ptr(Game) = buf_alloc(sizeof(Game))
+  g.reset(expansions)
+  return g
+end
+
+io reset (g: @ptr(Game), expansions: 0..7)
+  mem_set(g, 0, sizeof(Game))
+  for bug in 0..BUGS
+    owned = bug < Bug.Mosquito || bit(expansions, bug - Bug.Mosquito)
+    for color in 0..2
+      g.hands[color << 3 | bug] = if owned then FULL_HAND[bug] else 0 end
+    end
+  end
+  g.queens[Color.White] = START
+  g.queens[Color.Black] = START
+  g.expansions = expansions
+  g.holes = 1
+  # Games with different bugs in hand don't share positions.
+  g.hash = mix(expansions + 1)
+end
+
+# Copies a game without its working memory and the unused part of its history, which is most of it.
+io copy_game (to: @ptr(Game), from: @ptr(Game))
+  mem_copy(to, from, offsetof(Game, turns))
+  mem_copy(to + offsetof(Game, turns), from + offsetof(Game, turns), from.ply * 4)
+  mem_copy(to + offsetof(Game, hashes), from + offsetof(Game, hashes), from.ply * 8)
+end
+
+io to_move (g: @ptr(Game)) -> 0..1
+  return g.ply & 1
+end
+
+io last_turn (g: @ptr(Game)) -> i64
+  return if g.ply == 0 then NO_TURN else g.turns[g.ply - 1] end
+end
+
+io in_hand (g: @ptr(Game), color: 0..1, bug: 0..7) -> 0..3
+  return g.hands[color << 3 | bug]
+end
+
+# What a player has left to place, as a byte per kind of bug.
+io hand (g: @ptr(Game), color: 0..1) -> i64
+  return ptr_read_i64(g, offsetof(Game, hands) + color * BUGS)
+end
+
+# The `i`th cell whose top bug belongs to a player, out of `top_count`.
+io top (g: @ptr(Game), color: 0..1, i: i64) -> 0..1023
+  return g.tops[color << 4 | i]
+end
+
+io _add_top (g: @ptr(Game), color: 0..1, at: 0..1023)
+  g.tops[color << 4 | g.top_count[color]] = at
+  g.top_count[color] += 1
+end
+
+io _drop_top (g: @ptr(Game), color: 0..1, at: 0..1023)
+  i = color << 4
+  while g.tops[i] != at
+    i += 1
+  end
+  g.top_count[color] -= 1
+  g.tops[i] = g.tops[color << 4 | g.top_count[color]]
+end
+
+# Fills an empty cell, or empties a filled one, as far as its neighbors can tell.
+io toggle (g: @ptr(Game), at: 0..1023)
+  comptime for i in 0..6
+    g.around[neighbor(at, i)] ^= 1 << (i + 3) % 6
+  end
+end
+
+fn _groups (around: 0..63) -> 0..3
+  starts = group_starts(around)
+  # Starts are never next to each other, so there are three at most.
+  return (starts != 0) + ((starts & starts - 1) != 0) + ((starts & 42) == 42 || (starts & 21) == 21)
+end
+
+# Euler's formula keeps count of the holes: a bug joins the groups of bugs around it, and every group past the
+# first closes a loop. One that lands in a gap of its own size, with no groups but a ring, fills a hole.
+io _fill (g: @ptr(Game), at: 0..1023)
+  g.holes += _groups(g.around[at]) - 1
+  g.toggle(at)
+end
+
+io _empty (g: @ptr(Game), at: 0..1023)
+  g.holes -= _groups(g.around[at]) - 1
+  g.toggle(at)
+end
+
+io _put (g: @ptr(Game), at: 0..1023, tile: 0..63)
+  color = tile_color(tile)
+  bug = tile_bug(tile)
+  below = g.tiles[at]
+  if below == 0
+    g._fill(at)
+    g._add_top(color, at)
+  else
+    g.buried[g.buried_count] = at << 6 | below
+    g.buried_count += 1
+    if tile_color(below) != color
+      g._drop_top(tile_color(below), at)
+      g._add_top(color, at)
+    end
+  end
+  g.tiles[at] = tile
+  g.heights[at] += 1
+  g.hash ^= _zobrist(at, color, bug, g.heights[at])
+  if bug == Bug.Queen
+    g.queens[color] = at
+  end
+end
+
+# Takes the top bug off an occupied cell and returns its tile.
+io _lift (g: @ptr(Game), at: 0..1023) -> 0..63
+  tile = g.tiles[at]
+  color = tile_color(tile)
+  g.hash ^= _zobrist(at, color, tile_bug(tile), g.heights[at])
+  g.heights[at] -= 1
+  if g.heights[at] == 0
+    g.tiles[at] = 0
+    g._empty(at)
+    g._drop_top(color, at)
+  else
+    below = g._unbury(at)
+    g.tiles[at] = below
+    if tile_color(below) != color
+      g._drop_top(color, at)
+      g._add_top(tile_color(below), at)
+    end
+  end
+  return tile
+end
+
+io _unbury (g: @ptr(Game), at: 0..1023) -> 0..63
+  i = g.buried_count - 1
+  while g.buried[i] >> 6 != at
+    i -= 1
+  end
+  tile = g.buried[i] & 63
+  g.buried_count -= 1
+  while i < g.buried_count
+    g.buried[i] = g.buried[i + 1]
+    i += 1
+  end
+  return tile
+end
+
+# Takes a turn without checking it, for turns that came from `list_turns`. Use `play` for anything else.
+io apply (g: @ptr(Game), turn: i64)
+  match kind(turn) Kind
+    Place =>
+      color = g.to_move()
+      bug = target(turn)
+      left = g.in_hand(color, bug)
+      g.hands[color << 3 | bug] = left - 1
+      g._put(origin(turn), new_tile(color, bug, FULL_HAND[bug] - left + 1))
+    Move => g._put(target(turn), g._lift(origin(turn)))
+    Pass | None => 0
+  end
+  g.hash ^= _TURN_KEY
+  g.turns[g.ply] = turn
+  g.hashes[g.ply] = g.hash
+  g.ply += 1
+end
+
+# Takes back the last turn and returns it, or returns `NO_TURN` when there is none.
+io undo (g: @ptr(Game)) -> i64
+  if g.ply == 0
+    return NO_TURN
+  end
+  g.ply -= 1
+  g.hash ^= _TURN_KEY
+  turn = g.turns[g.ply]
+  match kind(turn) Kind
+    Place =>
+      g._lift(origin(turn))
+      g.hands[g.to_move() << 3 | target(turn)] += 1
+      if target(turn) == Bug.Queen
+        g.queens[g.to_move()] = START
+      end
+    Move => g._put(origin(turn), g._lift(target(turn)))
+    Pass | None => 0
+  end
+  return turn
+end
+
+# Whether a player's queen is on the board.
+io has_queen (g: @ptr(Game), color: 0..1) -> b1
+  return g.in_hand(color, Bug.Queen) == 0
+end
+
+io surrounded (g: @ptr(Game), color: 0..1) -> b1
+  return g.around[g.queens[color]] == 63 && g.has_queen(color)
+end
+
+# Whether this position has come up twice before in the last 32 turns.
+io _repeated (g: @ptr(Game)) -> b1
+  # The number of turns so far, and only every other position has the same player to move.
+  last = g.ply - 1
+  first = if last > 32 then last - 32 else 0 end
+  seen = 0
+  i = last - 2
+  while i >= first
+    if g.hashes[i] == g.hash
+      seen += 1
+    end
+    i -= 2
+  end
+  return seen >= 2
+end
+
+io outcome (g: @ptr(Game)) -> Outcome
+  if g.ply > 10 && g._repeated()
+    return Outcome.Draw
+  end
+  white = g.surrounded(Color.White)
+  black = g.surrounded(Color.Black)
+  if white != black
+    return if white then Outcome.BlackWins else Outcome.WhiteWins end
+  end
+  return if white || g.ply == MAX_PLY then Outcome.Draw else Outcome.Open end
+end
+
+# Identifies what can happen next, for caching. A bug that just moved can't be moved again by a pillbug, so
+# where it landed counts too.
+io position_key (g: @ptr(Game)) -> i64
+  turn = g.last_turn()
+  return if kind(turn) == Kind.Move then g.hash ^ target(turn) else g.hash end
+end

@@ -1,0 +1,173 @@
+# `cli`: play, analyse and take back turns by hand, with the engine when asked.
+
+use ../hive/game
+use ../hive/turns
+use ../search/engine
+use ../uhp/client
+use ./console
+use ./prompt
+
+struct _Session
+  game: @ptr(Game)
+  engine: Engine
+  # A second engine, for the `mcts` command.
+  sampler: Engine
+  # For `pv`, and for `newgame` to read into, so that a game string it refuses leaves the game as it was.
+  spare: @ptr(Game)
+  # The ply before each command that took a turn, for `undo`.
+  marks: vec
+  # The position the last `ai` searched and the line it expected.
+  searched: @ptr(Game)
+  line: vec
+  out: bytes
+end
+
+io _take (s: _Session, turn: i64)
+  vec_push(s.marks, s.game.ply)
+  s.game.apply(turn)
+end
+
+io _think (s: _Session, depth: i64, ns: i64)
+  turn = s.engine.best_turn(s.game, depth, ns)
+  if turn == NO_TURN
+    return 0
+  end
+  if s.engine.options.verbose
+    put_report(s.out, s.engine, s.game)
+    emit(s.out)
+  end
+  copy_game(s.searched, s.game)
+  vec_clear(s.line)
+  for i in 0..s.engine.line.len
+    vec_push(s.line, s.engine.line[i])
+  end
+  s._take(turn)
+end
+
+io _undo (s: _Session)
+  if s.marks.len > 0
+    mark = vec_pop(s.marks)
+    while s.game.ply > mark
+      s.game.undo()
+    end
+  end
+end
+
+io _show_line (s: _Session)
+  board = s.spare
+  copy_game(board, s.searched)
+  for i in 0..s.line.len
+    board.apply(s.line[i])
+    if i > 0
+      put(s.out, "Principal variation depth ")
+      bytes_push_i64(s.out, i)
+      put(s.out, "\n")
+      put_picture(s.out, board)
+    end
+  end
+  put(s.out, "Current game:\n")
+  emit(s.out)
+end
+
+# The number that follows a command word, or -1.
+io _argument (line: bytes) -> i64
+  word = bytes_new(32)
+  for i in 0..line.len + 1
+    if i < line.len && line[i] != ' '
+      bytes_push_u8(word, line[i])
+    else
+      n = parse_number(word, word.len, 1000000000000000000)
+      if n >= 0
+        return n
+      end
+      bytes_clear(word)
+    end
+  end
+  return -1
+end
+
+io interact (options: Options)
+  s = alloc _Session
+  s.game = new_game(BASE_MLP)
+  s.spare = new_game(BASE_MLP)
+  s.searched = new_game(BASE_MLP)
+  s.engine = new_engine(options)
+  sampling: Options = alloc Options
+  mem_copy(sampling, options, sizeof(Options))
+  sampling.strategy = Strategy.Mcts
+  s.sampler = new_engine(sampling)
+  s.marks = vec_new(256)
+  s.line = vec_new(64)
+  s.out = bytes_new(8192)
+  input = new_reader(0)
+  turns = vec_new(1024)
+  while 1
+    if s.game.outcome() != Outcome.Open
+      put_picture(s.out, s.game)
+      put(s.out, if s.game.outcome() == Outcome.Draw then "Game over. Draw.\n" else "Game over.\n" end)
+      emit(s.out)
+      break
+    end
+    vec_clear(turns)
+    s.game.list_turns(turns)
+    if turns[0] == PASS
+      s.game.apply(PASS)
+      continue
+    end
+    put_picture(s.out, s.game)
+    put(s.out, if s.game.to_move() == Color.White then "White" else "Black" end)
+    put(s.out, " to move: ")
+    emit(s.out)
+    if !input.read_line()
+      io_write(1, "\n")
+      break
+    end
+    line = input.line
+    if starts(line, "ai")
+      depth = _argument(line)
+      if depth >= 1 && depth <= 255
+        s._think(depth, -1)
+      else
+        s._think(0, 5000000000)
+      end
+    elif starts(line, "mcts")
+      turn = s.sampler.best_turn(s.game, 0, 5000000000)
+      if turn != NO_TURN
+        s._take(turn)
+      end
+    elif starts(line, "move") || starts(line, "place")
+      turn = if starts(line, "move") then pick_movement(input, s.game, turns) else pick_placement(input, s.game, turns) end
+      if turn != NO_TURN
+        s._take(turn)
+      end
+      if input.ended
+        io_write(1, "\n")
+        break
+      end
+    elif starts(line, "pass")
+      s._take(PASS)
+    elif starts(line, "undo")
+      s._undo()
+    elif starts(line, "pv")
+      s._show_line()
+    elif starts(line, "newgame")
+      if !input.ask_line("Game type? ")
+        io_write(1, "\n")
+        break
+      end
+      if load_game(s.spare, input.line)
+        old = s.game
+        s.game = s.spare
+        s.spare = old
+        vec_clear(s.marks)
+        vec_clear(s.line)
+      else
+        io_write(1, "Invalid game string\n")
+      end
+    elif starts(line, "q") || starts(line, "exit")
+      break
+    else
+      io_write(1, "commands: ai [depth], mcts, pv, move, place, pass, undo, newgame, quit\n")
+    end
+  end
+end

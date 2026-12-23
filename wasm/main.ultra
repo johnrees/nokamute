@@ -1,0 +1,48 @@
+# The engine as a WebAssembly module, built for WASI. Each call of `_start` reads one command from fd 0 and
+# writes the reply to fd 1. The first call reads eight random bytes instead, the seed, and opens the session.
+
+use ../search/engine
+use ../uhp/server
+
+# The longest command taken, in bytes. The longest game's string fits.
+const LIMIT = 65536
+
+struct Session
+  server: Server
+  # A byte longer than `LIMIT`, to tell a command that is too long.
+  line: ptr
+  reply: bytes
+end
+
+state Web
+reg session 0..4294967296 0
+
+io open () -> Session
+  s = alloc Session
+  s.line = buf_alloc(LIMIT + 1)
+  s.reply = bytes_new(LIMIT)
+  options = default_options()
+  options.table_mib = 8
+  options.threads = 1
+  io_read(0, s.line, 8)
+  options.seed = ptr_read_i64(s.line, 0)
+  s.server = new_server(options)
+  return s
+end
+
+io main ()
+  if session == 0
+    session = open()
+    return 0
+  end
+  s: Session = session
+  len = io_read(0, s.line, LIMIT + 1)
+  bytes_clear(s.reply)
+  if len > LIMIT
+    bytes_push(s.reply, "err command longer than 65536 bytes\nok\n")
+  else
+    command(s.server, s.line, len, s.reply)
+  end
+  io_write(1, bytes_ptr(s.reply), bytes_len(s.reply))
+  return 0
+end

@@ -1,7 +1,0 @@
-/// The engine as a WebAssembly module: one UHP session per handle.
-Package {
-    name: "nokamute.wasm"
-    src: "."
-    deps: [Dep { name: "search" }, Dep { name: "uhp" }]
-    ffi: Ffi { symbols: ["nokamute_*"], common: Link { ld_flags: ["--allow-undefined"] } }
-}

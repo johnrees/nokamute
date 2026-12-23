@@ -1,0 +1,101 @@
+# Remembers what earlier searches found, by position key. Any number of threads can share one.
+
+use ../hive/game
+
+# What a stored value says about the true one.
+enum Bound { Exact, Upper, Lower }
+
+# Buckets of two entries. The first slot keeps the deepest result of the current search, and the second takes
+# whatever the first turns away.
+#
+# An entry is two words, its packed data and `key ^ data`. Nothing locks them, so a reader can see the halves of
+# two different writes, but then the words don't combine to its key and it's a miss.
+struct Table
+  words: i64
+  buckets: i64
+  # How many buckets there is memory for.
+  room: i64
+  # Counts searches. Entries from before `oldest` are as good as gone.
+  generation: i64
+  oldest: i64
+end
+
+const _ENTRY = 16
+const _BUCKET = 32
+const _LAST_GENERATION = 0x7fff
+
+# Empties the table and makes it fit in `mib` MiB, or one bucket if that's zero. It's ready after `advance`.
+# Memory is never given back, so this only asks for more if the table has never been that big.
+io resize (t: Table, mib: i64)
+  t.buckets = min(max((mib << 20) / _BUCKET, 1), 1 << 32)
+  if t.buckets > t.room
+    t.words = buf_alloc(t.buckets * _BUCKET)
+    t.room = t.buckets
+  end
+  t.oldest = t.generation + 1
+end
+
+# Starts a new search: everything already stored gives way to what comes next.
+io advance (t: Table)
+  if t.generation == _LAST_GENERATION
+    mem_set(t.words, 0, t.room * _BUCKET)
+    t.generation = 0
+    t.oldest = 1
+  end
+  t.generation += 1
+end
+
+# An entry's data, from the low bits up. Zero is no entry.
+#
+#     0-21   the best turn
+#     22-23  bound
+#     24-30  depth
+#     31-47  value, signed
+#     48-62  generation, from 1
+fn _pack (value: -65536..65535, depth: 0..127, bound: 0..2, best: i64, generation: 0..32767) -> i64
+  return generation << 48 | (value & 0x1ffff) << 31 | depth << 24 | bound << TURN_BITS | best
+end
+
+fn best_of (data: i64) -> i64
+  return data & (1 << TURN_BITS) - 1
+end
+
+fn bound_of (data: i64) -> 0..3
+  return data >> TURN_BITS & 3
+end
+
+fn depth_of (data: i64) -> 0..127
+  return data >> 24 & 127
+end
+
+fn value_of (data: i64) -> i64
+  return data << 16 >> 47
+end
+
+# Where the bucket for a key is. The key's low bits lead, because positions that differ only in the bug that
+# moved last differ only there.
+io _bucket (t: Table, key: i64) -> i64
+  return t.words + ushr(ushr(rotr(key, 10), 32) * t.buckets, 32) * _BUCKET
+end
+
+# What's stored for this position, or zero.
+io probe (t: Table, key: i64) -> i64
+  bucket = t._bucket(key)
+  comptime for slot in 0..2
+    data = atomic_load_i64(bucket, slot * _ENTRY)
+    if (data ^ atomic_load_i64(bucket, slot * _ENTRY + 8)) == key && data >> 48 >= t.oldest
+      return data
+    end
+  end
+  return 0
+end
+
+# Files a result over a shallower or older one, or else over whatever came last.
+io store (t: Table, key: i64, value: i64, depth: i64, bound: Bound, best: i64)
+  bucket = t._bucket(key)
+  deep = atomic_load_i64(bucket, 0)
+  slot = if deep >> 48 == t.generation && depth_of(deep) > depth then _ENTRY else 0 end
+  data = _pack(value, depth, bound, best, t.generation)
+  atomic_store_i64(bucket, slot, data)
+  atomic_store_i64(bucket, slot + 8, key ^ data)
+end

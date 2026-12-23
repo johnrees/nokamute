@@ -1,0 +1,120 @@
+# Picking a turn by hand: the board with the choices numbered, then the bug to place.
+
+use ../hive/hex
+use ../hive/game
+use ../hive/print
+use ../uhp/client
+use ./console
+
+# Appends `cell` unless it's there already.
+io _add (cells: vec, cell: i64)
+  for i in 0..cells.len
+    if cells[i] == cell
+      return 0
+    end
+  end
+  vec_push(cells, cell)
+end
+
+io _say (text: ptr)
+  io_write(1, text, str_len(text))
+end
+
+# Shows the board with `cells` numbered and returns the one picked, or -1.
+io _pick_cell (input: Reader, g: @ptr(Game), prompt: ptr, cells: vec) -> i64
+  vec_sort(cells)
+  out = bytes_new(4096)
+  g.push_picture(cells, out)
+  emit(out)
+  if !input.ask_line(prompt)
+    return -1
+  end
+  index = parse_number(input.line, input.line.len, 1000000000)
+  if index < 0
+    _say("Invalid. Enter a number.\n")
+    return -1
+  end
+  if index >= cells.len
+    _say("Not one of the options.\n")
+    return -1
+  end
+  return cells[index]
+end
+
+# A movement picked from `turns`, or `NO_TURN` to ask again.
+io pick_movement (input: Reader, g: @ptr(Game), turns: vec) -> i64
+  starts = vec_new(64)
+  for i in 0..turns.len
+    if kind(turns[i]) == Kind.Move
+      _add(starts, origin(turns[i]))
+    end
+  end
+  if starts.len == 0
+    _say("No movements available.\n")
+    return NO_TURN
+  end
+  from = _pick_cell(input, g, "Move which bug? ", starts)
+  if from < 0
+    return NO_TURN
+  end
+  ends = vec_new(64)
+  for i in 0..turns.len
+    if kind(turns[i]) == Kind.Move && origin(turns[i]) == from
+      _add(ends, target(turns[i]))
+    end
+  end
+  to = _pick_cell(input, g, "Move to where? ", ends)
+  return if to < 0 then NO_TURN else move(from, to) end
+end
+
+# A bug picked from the set of bits `bugs`, or -1.
+io _pick_bug (input: Reader, bugs: i64) -> i64
+  out = bytes_new(256)
+  for bug in 0..BUGS
+    if bit(bugs, bug)
+      bytes_push(out, BUG_EMOJI[bug])
+      put(out, ":")
+      bytes_push(out, BUG_NAMES[bug])
+      put(out, ", ")
+    end
+  end
+  put(out, "\n")
+  emit(out)
+  if !input.ask_line("Which bug? ")
+    return -1
+  end
+  first = if input.line.len == 0 then 0 else input.line[0] | 32 end
+  for bug in 0..BUGS
+    if first == ptr_read_u8("qgsabmlp", bug)
+      if bit(bugs, bug)
+        return bug
+      end
+      _say("Bug not available.\n")
+      return -1
+    end
+  end
+  _say("Unrecognized bug.\n")
+  return -1
+end
+
+# A placement picked from `turns`, or `NO_TURN` to ask again.
+io pick_placement (input: Reader, g: @ptr(Game), turns: vec) -> i64
+  cells = vec_new(64)
+  bugs = 0
+  for i in 0..turns.len
+    if kind(turns[i]) == Kind.Place
+      _add(cells, origin(turns[i]))
+      bugs |= 1 << target(turns[i])
+    end
+  end
+  if cells.len == 0
+    _say("No placements available.\n")
+    return NO_TURN
+  end
+  at = _pick_cell(input, g, "Place new bug where? ", cells)
+  if at < 0
+    return NO_TURN
+  end
+  bug = _pick_bug(input, bugs)
+  return if bug < 0 then NO_TURN else place(bug, at) end
+end

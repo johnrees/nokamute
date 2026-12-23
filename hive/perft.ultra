@@ -1,0 +1,25 @@
+# Counting positions, the usual check of a turn generator.
+
+use ./game
+use ./turns
+
+# The number of ways to take `depth` turns. `list` is working memory.
+io perft (g: @ptr(Game), depth: i64, list: vec) -> i64
+  if depth == 0 || g.outcome() != Outcome.Open
+    return depth == 0
+  end
+  first = list.len
+  g.list_turns(list)
+  last = list.len
+  n = last - first
+  if depth > 1
+    n = 0
+    for i in first..last
+      g.apply(list[i])
+      n += g.perft(depth - 1, list)
+      g.undo()
+    end
+  end
+  vec_trunc(list, first)
+  return n
+end

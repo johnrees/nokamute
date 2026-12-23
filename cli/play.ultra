@@ -1,0 +1,210 @@
+# `play`: one game between any mix of a person, our engine and other UHP engines.
+
+use ../hive/game
+use ../hive/turns
+use ../hive/notation
+use ../search/engine
+use ../uhp/client
+use ./args
+use ./console
+use ./prompt
+
+enum Mind { Human, Ours, Theirs }
+
+# What `choose` returns besides a turn: an external engine gave no turn, or standard input closed.
+const GAVE_UP = 0
+const CLOSED = -1
+
+struct Player
+  mind: Mind
+  # For `Ours`.
+  engine: Engine
+  # For `Theirs`.
+  remote: Client
+end
+
+# Seats one player. Returns 0 if their engine can't be started.
+io _seat (name: bytes, options: Options) -> Player
+  p = alloc Player
+  if str_eq(name, "human")
+    p.mind = Mind.Human
+  elif str_eq(name, "ai") || str_eq(name, "nokamute")
+    p.mind = Mind.Ours
+    p.engine = new_engine(options)
+  else
+    p.mind = Mind.Theirs
+    argv: Vec<bytes> = vec_new(1)
+    vec_push(argv, name)
+    p.remote = connect(argv)
+    if p.remote.fault != Fault.None
+      complain("", p.remote.why, "")
+      p.remote.hang_up()
+      return 0
+    end
+  end
+  return p
+end
+
+io _put_name (out: bytes, p: Player)
+  match p.mind Mind
+    Human => put(out, "human")
+    Ours => put(out, if p.engine.options.strategy == Strategy.Random then "random" else "nokamute" end)
+    Theirs => bytes_push(out, p.remote.name)
+  end
+end
+
+io _choose (p: Player, g: @ptr(Game), depth: i64, ns: i64, input: Reader, out: bytes) -> i64
+  match p.mind Mind
+    Human =>
+      turns = vec_new(256)
+      g.list_turns(turns)
+      if turns[0] == PASS
+        return PASS
+      end
+      while 1
+        if !input.ask_line("move or place: ")
+          return CLOSED
+        end
+        line = input.line
+        turn = NO_TURN
+        if starts(line, "move")
+          turn = pick_movement(input, g, turns)
+        elif starts(line, "place")
+          turn = pick_placement(input, g, turns)
+        end
+        if turn != NO_TURN
+          return turn
+        end
+        if input.ended
+          return CLOSED
+        end
+      end
+    Ours =>
+      turn = p.engine.best_turn(g, depth, ns)
+      if p.engine.options.verbose
+        put_report(out, p.engine, g)
+        emit(out)
+      end
+      return if turn == NO_TURN then PASS else turn end
+    Theirs => return p.remote.choose_turn(depth, ns)
+  end
+  return GAVE_UP
+end
+
+# Keeps an external engine's board in step.
+io _tell (p: Player, turn: i64) -> b1
+  if p.mind != Mind.Theirs || p.remote.play_turn(turn)
+    return 1
+  end
+  complain("", p.remote.why, "")
+  return 0
+end
+
+io _start (p: Player, game_type: bytes) -> b1
+  if p.mind != Mind.Theirs || p.remote.start_game(game_type)
+    return 1
+  end
+  complain("", p.remote.why, "")
+  return 0
+end
+
+io _illegal (out: bytes, g: @ptr(Game), p: Player, move: bytes, winner: Player)
+  _put_name(out, p)
+  put(out, " played an illegal move: ")
+  bytes_push(out, move)
+  put(out, "\nGame log: ")
+  put_game_log(out, g)
+  put(out, "\nGame over: ")
+  _put_name(out, winner)
+  put(out, " won.\n")
+  emit(out)
+end
+
+# Plays to the end and announces the result. Returns the exit status.
+io _referee (white: Player, black: Player, g: @ptr(Game), depth: i64, ns: i64) -> i64
+  input = new_reader(0)
+  out = bytes_new(8192)
+  list = vec_new(256)
+  written = bytes_new(32)
+  while 1
+    color = g.to_move()
+    mover = if color == Color.White then white else black end
+    other = if color == Color.White then black else white end
+    put_picture(out, g)
+    _put_name(out, mover)
+    put(out, " (")
+    put(out, if color == Color.White then "White" else "Black" end)
+    put(out, ") to move\n")
+    emit(out)
+    turn = _choose(mover, g, depth, ns, input, out)
+    if turn == CLOSED
+      put(out, "\n")
+      emit(out)
+      return 0
+    end
+    if turn == GAVE_UP
+      if mover.remote.fault != Fault.BadReply
+        complain("", mover.remote.why, "")
+        return 1
+      end
+      _illegal(out, g, mover, mover.remote.answer, other)
+      return 0
+    end
+    # The name of a turn depends on the board before it.
+    bytes_clear(written)
+    g.push_move(turn, written)
+    if !g.play(turn, list)
+      _illegal(out, g, mover, written, other)
+      return 0
+    end
+    if g.outcome() != Outcome.Open
+      put_picture(out, g)
+      put(out, "Game log: ")
+      put_game_log(out, g)
+      put(out, "\nGame over: ")
+      if g.outcome() == Outcome.Draw
+        put(out, "draw.\n")
+      else
+        _put_name(out, if g.outcome() == Outcome.WhiteWins then white else black end)
+        put(out, " won.\n")
+      end
+      emit(out)
+      return 0
+    end
+    if !_tell(white, turn) || !_tell(black, turn)
+      return 1
+    end
+  end
+  return 0
+end
+
+io _close (p: Player)
+  if p.mind == Mind.Theirs
+    p.remote.hang_up()
+  end
+end
+
+# Returns the exit status.
+io play_game (run: Invocation) -> i64
+  white = _seat(run.white, run.options)
+  if white == 0
+    return 1
+  end
+  defer _close(white)
+  black = _seat(run.black, run.options)
+  if black == 0
+    return 1
+  end
+  defer _close(black)
+  g = new_game(BASE)
+  if !load_game(g, run.game_type)
+    complain("not a game string: '", run.game_type, "'")
+    return 2
+  end
+  if !_start(white, run.game_type) || !_start(black, run.game_type)
+    return 1
+  end
+  # Whoever isn't told how long to think takes five seconds.
+  ns = if run.depth == 0 && run.ns < 0 then 5000000000 else run.ns end
+  return _referee(white, black, g, run.depth, ns)
+end

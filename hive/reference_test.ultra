@@ -1,0 +1,657 @@
+# The rules written the slow, obvious way, straight from the rule book, and seeded random games that compare
+# them with `list_turns` and `outcome`. Nothing below `Table` uses the wrapping grid, the neighbor masks or any
+# of the engine's working memory.
+
+use ./hex
+use ./game
+use ./turns
+
+# A spot on a plane that never wraps is a number: 1024 to a row, well away from zero.
+const _ORIGIN = 512 * 1024 + 512
+# The neighbors of a spot, clockwise from the north-west.
+const _AROUND = [-1025, -1024, 1, 1025, 1024, -1]
+
+struct Table
+  # Each bug as its spot, level (from 1), color and kind: `spot | level << 24 | color << 32 | bug << 36`.
+  pieces: vec
+  # A piece that's in the air, so that nothing sees it, or -1.
+  lifted: i64
+  # How many of each bug are left to place, at `color * 8 + bug`.
+  hands: vec
+  ply: i64
+  # The spot of the bug moved last turn, or -1. It can't be moved again yet.
+  rested: i64
+  # Where a bug in the air can go.
+  reached: vec
+  flood: vec
+  # What each position looked like, for spotting repeats.
+  seen: vec
+end
+
+io spot_of (piece: i64) -> i64
+  return piece & 0xffffff
+end
+io level_of (piece: i64) -> i64
+  return piece >> 24 & 255
+end
+io color_of (piece: i64) -> i64
+  return piece >> 32 & 1
+end
+io bug_of (piece: i64) -> i64
+  return piece >> 36
+end
+
+io cell_of (spot: i64) -> i64
+  x = spot % 1024 - 512
+  y = spot / 1024 - 512
+  return (START + 32 * y + x) & 1023
+end
+
+io new_table (expansions: i64) -> Table
+  t = alloc Table
+  t.pieces = vec_new(32)
+  t.hands = vec_new(16)
+  t.reached = vec_new(256)
+  t.flood = vec_new(64)
+  t.seen = vec_new(128)
+  t.lifted = -1
+  t.rested = -1
+  for color in 0..2
+    for bug in 0..BUGS
+      owned = bug < Bug.Mosquito || bit(expansions, bug - Bug.Mosquito)
+      vec_push(t.hands, if owned then FULL_HAND[bug] else 0 end)
+    end
+  end
+  return t
+end
+
+io height (t: Table, at: i64) -> i64
+  n = 0
+  for i in 0..t.pieces.len
+    n += i != t.lifted && spot_of(t.pieces[i]) == at
+  end
+  return n
+end
+
+# The index of the bug on top of a spot, or -1.
+io top_at (t: Table, at: i64) -> i64
+  h = t.height(at)
+  for i in 0..t.pieces.len
+    if i != t.lifted && spot_of(t.pieces[i]) == at && level_of(t.pieces[i]) == h
+      return i
+    end
+  end
+  return -1
+end
+
+io push_new (v: vec, x: i64)
+  for i in 0..v.len
+    if v[i] == x
+      return 0
+    end
+  end
+  vec_push(v, x)
+end
+
+io adjacent (a: i64, b: i64) -> b1
+  for i in 0..6
+    if a + _AROUND[i] == b
+      return 1
+    end
+  end
+  return 0
+end
+
+# The One Hive rule: every bug on the table can be walked to from every other.
+io one_hive (t: Table) -> b1
+  vec_clear(t.flood)
+  for i in 0..t.pieces.len
+    if i != t.lifted && t.flood.len == 0
+      vec_push(t.flood, spot_of(t.pieces[i]))
+    end
+  end
+  next = 0
+  while next < t.flood.len
+    for i in 0..6
+      s = t.flood[next] + _AROUND[i]
+      if t.height(s) > 0
+        push_new(t.flood, s)
+      end
+    end
+    next += 1
+  end
+  for i in 0..t.pieces.len
+    if i != t.lifted
+      found = 0
+      for k in 0..t.flood.len
+        found |= t.flood[k] == spot_of(t.pieces[i])
+      end
+      if !found
+        return 0
+      end
+    end
+  end
+  return 1
+end
+
+# How many of the two spots beside both `a` and `b` are stacked higher than `level`.
+io walls (t: Table, a: i64, b: i64, level: i64) -> i64
+  n = 0
+  for i in 0..6
+    s = a + _AROUND[i]
+    if adjacent(s, b) && t.height(s) > level
+      n += 1
+    end
+  end
+  return n
+end
+
+# A step along the ground has to fit between the bugs on either side and keep touching one of them.
+io can_crawl (t: Table, from: i64, to: i64) -> b1
+  return t.height(from) == 0 && t.height(to) == 0 && t.walls(from, to, 0) == 1
+end
+
+# A step that starts or ends on the hive is blocked when the stacks on both sides are taller than both ends.
+io can_climb (t: Table, from: i64, to: i64) -> b1
+  level = max(t.height(from), t.height(to))
+  return level > 0 && t.walls(from, to, level) < 2
+end
+
+# Adds to `t.reached` everywhere a bug in the air that moves like `bug` can go from `from`.
+io reach (t: Table, from: i64, bug: i64)
+  match bug Bug
+    Queen | Pillbug | Beetle =>
+      for i in 0..6
+        to = from + _AROUND[i]
+        if t.can_crawl(from, to) || (bug == Bug.Beetle && t.can_climb(from, to))
+          vec_push(t.reached, to)
+        end
+      end
+    Grasshopper =>
+      for i in 0..6
+        to = from + _AROUND[i]
+        if t.height(to) > 0
+          while t.height(to) > 0
+            to += _AROUND[i]
+          end
+          vec_push(t.reached, to)
+        end
+      end
+    Spider =>
+      for i in 0..6
+        a = from + _AROUND[i]
+        if !t.can_crawl(from, a)
+          continue
+        end
+        for j in 0..6
+          b = a + _AROUND[j]
+          if b == from || !t.can_crawl(a, b)
+            continue
+          end
+          for k in 0..6
+            c = b + _AROUND[k]
+            if c != from && c != a && t.can_crawl(b, c)
+              vec_push(t.reached, c)
+            end
+          end
+        end
+      end
+    Ant =>
+      vec_clear(t.flood)
+      vec_push(t.flood, from)
+      next = 0
+      while next < t.flood.len
+        for i in 0..6
+          to = t.flood[next] + _AROUND[i]
+          if t.can_crawl(t.flood[next], to)
+            push_new(t.flood, to)
+          end
+        end
+        next += 1
+      end
+      for i in 1..t.flood.len
+        vec_push(t.reached, t.flood[i])
+      end
+    Ladybug =>
+      for i in 0..6
+        a = from + _AROUND[i]
+        if t.height(a) == 0 || !t.can_climb(from, a)
+          continue
+        end
+        for j in 0..6
+          b = a + _AROUND[j]
+          if t.height(b) == 0 || !t.can_climb(a, b)
+            continue
+          end
+          for k in 0..6
+            c = b + _AROUND[k]
+            if c != from && t.height(c) == 0 && t.can_climb(b, c)
+              vec_push(t.reached, c)
+            end
+          end
+        end
+      end
+    # It only copies others.
+    Mosquito => 0
+  end
+end
+
+# What the bug on top can move like, as a bit per kind.
+io kinds (t: Table, piece: i64) -> i64
+  if bug_of(piece) != Bug.Mosquito
+    return 1 << bug_of(piece)
+  end
+  if level_of(piece) > 1
+    return 1 << Bug.Beetle
+  end
+  near = 0
+  for i in 0..6
+    n = t.top_at(spot_of(piece) + _AROUND[i])
+    if n >= 0
+      near |= 1 << bug_of(t.pieces[n])
+    end
+  end
+  return near
+end
+
+io moved_to_move (t: Table) -> i64
+  return t.ply % 2
+end
+
+# A pillbug's throws: a neighbor goes up over the pillbug and down into an empty spot beside it.
+io throws (t: Table, by: i64, out: vec)
+  for i in 0..6
+    from = by + _AROUND[i]
+    if t.height(from) != 1 || t.rested == from
+      continue
+    end
+    t.lifted = t.top_at(from)
+    if t.one_hive() && t.can_climb(from, by)
+      for k in 0..6
+        to = by + _AROUND[k]
+        if to != from && t.height(to) == 0 && t.can_climb(by, to)
+          push_new(out, move(cell_of(from), cell_of(to)))
+        end
+      end
+    end
+    t.lifted = -1
+  end
+end
+
+io placements (t: Table, out: vec)
+  me = t.moved_to_move()
+  spots = vec_new(64)
+  if t.ply == 0
+    vec_push(spots, _ORIGIN)
+  end
+  for p in 0..t.pieces.len
+    piece = t.pieces[p]
+    if t.top_at(spot_of(piece)) == p && (t.ply == 1 || color_of(piece) == me)
+      for i in 0..6
+        s = spot_of(piece) + _AROUND[i]
+        if t.height(s) == 0
+          push_new(spots, s)
+        end
+      end
+    end
+  end
+  for n in 0..spots.len
+    enemy = 0
+    for i in 0..6
+      beside = t.top_at(spots[n] + _AROUND[i])
+      enemy |= beside >= 0 && color_of(t.pieces[beside]) != me
+    end
+    if t.ply > 1 && enemy
+      continue
+    end
+    for bug in 0..BUGS
+      # Tournament rule: no queen on the first turn. She has to be down by the fourth.
+      late = t.ply >= 6 && t.hands[me * 8] > 0 && bug != Bug.Queen
+      if t.hands[me * 8 + bug] > 0 && !(t.ply < 2 && bug == Bug.Queen) && !late
+        vec_push(out, place(bug, cell_of(spots[n])))
+      end
+    end
+  end
+end
+
+# Every legal turn, each one once.
+io steps (t: Table, out: vec)
+  vec_clear(out)
+  me = t.moved_to_move()
+  t.placements(out)
+  if t.hands[me * 8] == 0
+    for p in 0..t.pieces.len
+      piece = t.pieces[p]
+      at = spot_of(piece)
+      if color_of(piece) != me || t.top_at(at) != p
+        continue
+      end
+      moves_as = t.kinds(piece)
+      if t.rested == at
+        continue
+      end
+      if bit(moves_as, Bug.Pillbug)
+        t.throws(at, out)
+      end
+      t.lifted = p
+      if level_of(piece) > 1 || t.one_hive()
+        vec_clear(t.reached)
+        for bug in 0..BUGS
+          if bit(moves_as, bug)
+            t.reach(at, bug)
+          end
+        end
+        for i in 0..t.reached.len
+          push_new(out, move(cell_of(at), cell_of(t.reached[i])))
+        end
+      end
+      t.lifted = -1
+    end
+  end
+  if out.len == 0
+    vec_push(out, PASS)
+  end
+end
+
+io spot_holding (t: Table, cell: i64) -> i64
+  for i in 0..t.pieces.len
+    if cell_of(spot_of(t.pieces[i])) == cell
+      return spot_of(t.pieces[i])
+    end
+  end
+  return -1
+end
+
+# The spot of a cell next to the hive.
+io spot_near (t: Table, cell: i64) -> i64
+  if t.pieces.len == 0
+    return _ORIGIN
+  end
+  if t.spot_holding(cell) >= 0
+    return t.spot_holding(cell)
+  end
+  for i in 0..t.pieces.len
+    for k in 0..6
+      s = spot_of(t.pieces[i]) + _AROUND[k]
+      if cell_of(s) == cell
+        return s
+      end
+    end
+  end
+  return -1
+end
+
+io take (t: Table, turn: i64)
+  t.rested = -1
+  match kind(turn) Kind
+    Place =>
+      color = t.moved_to_move()
+      bug = target(turn)
+      vec_push(t.pieces, t.spot_near(origin(turn)) | 1 << 24 | color << 32 | bug << 36)
+      t.hands[color * 8 + bug] -= 1
+    Move =>
+      p = t.top_at(t.spot_holding(origin(turn)))
+      t.lifted = p
+      to = t.spot_near(target(turn))
+      level = t.height(to) + 1
+      t.pieces[p] = to | level << 24 | color_of(t.pieces[p]) << 32 | bug_of(t.pieces[p]) << 36
+      t.lifted = -1
+      t.rested = to
+    Pass | None => 0
+  end
+  t.ply += 1
+end
+
+io surrounded_in (t: Table, color: i64) -> b1
+  for p in 0..t.pieces.len
+    piece = t.pieces[p]
+    if bug_of(piece) == Bug.Queen && color_of(piece) == color
+      open = 0
+      for i in 0..6
+        open += t.height(spot_of(piece) + _AROUND[i]) == 0
+      end
+      return open == 0
+    end
+  end
+  return 0
+end
+
+io _scramble (x: i64) -> i64
+  a = (x ^ ushr(x, 30)) * -4658895280553007687
+  b = (a ^ ushr(a, 27)) * -7723592293110705685
+  return b ^ ushr(b, 31)
+end
+
+# The result of the position, which also goes into the record of positions seen: one that has come up twice
+# before in the last 32 turns is a draw.
+io judge (t: Table) -> Outcome
+  now = _scramble(t.ply % 2)
+  for i in 0..t.pieces.len
+    now += _scramble(t.pieces[i])
+  end
+  repeats = 0
+  first = if t.seen.len > 32 then t.seen.len - 32 else 0 end
+  for i in first..t.seen.len
+    repeats += t.seen[i] == now
+  end
+  vec_push(t.seen, now)
+  white = t.surrounded_in(Color.White)
+  black = t.surrounded_in(Color.Black)
+  if repeats >= 2 || (white && black)
+    return Outcome.Draw
+  end
+  return if white then Outcome.BlackWins elif black then Outcome.WhiteWins else Outcome.Open end
+end
+
+# A xorshift generator over `v[0]`.
+io draw (seed: vec, n: i64) -> i64
+  x = seed[0]
+  x ^= x << 13
+  x ^= ushr(x, 7)
+  x ^= x << 17
+  seed[0] = x
+  return ushr(x, 1) % n
+end
+
+# Picks a turn. Plain random play seldom climbs, throws or repeats itself, so games of mood 1 lean that way
+# and games of mood 2 mostly go back to where they just came from.
+io pick (g: @ptr(Game), turns: vec, mood: i64, seed: vec, liked: vec) -> i64
+  vec_clear(liked)
+  lean = draw(seed, 4)
+  back = NO_TURN
+  if mood == 2 && g.ply > 1 && draw(seed, 8) > 0 && kind(g.turns[g.ply - 2]) == Kind.Move
+    back = move(target(g.turns[g.ply - 2]), origin(g.turns[g.ply - 2]))
+  end
+  for i in 0..turns.len
+    turn = turns[i]
+    wanted = turn == back
+    if mood == 1
+      climbs_up = kind(turn) == Kind.Move && g.tiles[target(turn)] != 0
+      throws_one = kind(turn) == Kind.Move && tile_color(g.tiles[origin(turn)]) != g.to_move()
+      strong = kind(turn) == Kind.Place && bit(0xb1, target(turn))
+      wanted = (lean == 0 && climbs_up) || (lean == 1 && throws_one) || (lean == 2 && strong)
+    end
+    if wanted
+      vec_push(liked, turn)
+    end
+  end
+  return if liked.len > 0 then liked[draw(seed, liked.len)] else turns[draw(seed, turns.len)] end
+end
+
+test random_games_match_the_reference_rules
+  seed = vec_new(1)
+  vec_push(seed, 0x2545f4914f6cdd1d)
+  turns = vec_new(512)
+  expected = vec_new(512)
+  liked = vec_new(512)
+  g = new_game(BASE)
+  # Counts of the awkward things that happened, so that the games are known to get to them.
+  wins = 0
+  draws = 0
+  stacks = 0
+  thrown = 0
+  climbing_mosquitoes = 0
+  for n in 0..400
+    expansions = draw(seed, 8)
+    if n % 4 == 0
+      expansions = BASE
+    elif n % 4 == 1
+      expansions = BASE_MLP
+    end
+    mood = n % 3
+    plies = draw(seed, 90)
+    g.reset(expansions)
+    t = new_table(expansions)
+    while 1
+      vec_clear(turns)
+      g.list_turns(turns)
+      vec_sort(turns)
+      t.steps(expected)
+      vec_sort(expected)
+      assert_eq(turns.len, expected.len)
+      for i in 0..turns.len
+        assert_eq(turns[i], expected[i])
+      end
+      result = t.judge()
+      assert_eq(g.outcome(), result)
+      wins += result == Outcome.WhiteWins || result == Outcome.BlackWins
+      draws += result == Outcome.Draw
+      if result != Outcome.Open || g.ply >= plies
+        break
+      end
+      turn = pick(g, turns, mood, seed, liked)
+      if kind(turn) == Kind.Move
+        stacks += g.heights[target(turn)] == 3
+        thrown += tile_color(g.tiles[origin(turn)]) != g.to_move()
+        climbing_mosquitoes += tile_bug(g.tiles[origin(turn)]) == Bug.Mosquito && g.tiles[target(turn)] != 0
+      end
+      g.apply(turn)
+      t.take(turn)
+    end
+  end
+  assert(wins > 0)
+  assert(draws > 0)
+  assert(stacks > 0)
+  assert(thrown > 0)
+  assert(climbing_mosquitoes > 0)
+end
+
+# Everything that makes up a position and its history, in an order that doesn't depend on how it was reached.
+io snapshot (g: @ptr(Game), out: bytes)
+  bytes_clear(out)
+  for at in 0..1024
+    if g.tiles[at] != 0 || g.heights[at] != 0 || g.around[at] != 0
+      bytes_push_i64(out, at)
+      bytes_push_u8(out, ':')
+      bytes_push_i64(out, g.tiles[at])
+      bytes_push_u8(out, ',')
+      bytes_push_i64(out, g.heights[at])
+      bytes_push_u8(out, ',')
+      bytes_push_i64(out, g.around[at])
+      for i in 0..g.buried_count
+        if g.buried[i] >> 6 == at
+          bytes_push_u8(out, '+')
+          bytes_push_i64(out, g.buried[i] & 63)
+        end
+      end
+      for color in 0..2
+        for i in 0..g.top_count[color]
+          if g.top(color, i) == at
+            bytes_push_u8(out, 'a' + color)
+          end
+        end
+      end
+      bytes_push_u8(out, ' ')
+    end
+  end
+  for i in 0..16
+    bytes_push_i64(out, g.hands[i])
+  end
+  for x in 0..2
+    bytes_push_u8(out, ' ')
+    bytes_push_i64(out, g.queens[x])
+    bytes_push_u8(out, ' ')
+    bytes_push_i64(out, g.top_count[x])
+  end
+  bytes_push_u8(out, ' ')
+  bytes_push_i64(out, g.buried_count)
+  bytes_push_u8(out, ' ')
+  bytes_push_i64(out, g.expansions)
+  bytes_push_u8(out, ' ')
+  bytes_push_i64(out, g.hash)
+  for i in 0..g.ply
+    bytes_push_u8(out, ' ')
+    bytes_push_i64(out, g.turns[i])
+    bytes_push_u8(out, '/')
+    bytes_push_i64(out, g.hashes[i])
+  end
+end
+
+# What the board says about the fields that are kept up to date beside it.
+io check_board (g: @ptr(Game))
+  filled = 0
+  for at in 0..1024
+    around = 0
+    for i in 0..6
+      around |= (g.tiles[neighbor(at, i)] != 0) << i
+    end
+    assert_eq(g.around[at], around)
+    assert_eq(g.heights[at] == 0, g.tiles[at] == 0)
+    if g.tiles[at] != 0
+      filled += 1
+      color = tile_color(g.tiles[at])
+      listed = 0
+      for i in 0..g.top_count[color]
+        listed += g.top(color, i) == at
+      end
+      assert_eq(listed, 1)
+      if tile_bug(g.tiles[at]) == Bug.Queen
+        assert_eq(g.queens[color], at)
+      end
+    end
+  end
+  assert_eq(g.top_count[0] + g.top_count[1], filled)
+end
+
+test every_turn_undoes_exactly
+  seed = vec_new(1)
+  vec_push(seed, 0x9e3779b97f4a7c1)
+  turns = vec_new(512)
+  liked = vec_new(512)
+  before = bytes_new(1 << 14)
+  after = bytes_new(1 << 14)
+  g = new_game(BASE_MLP)
+  fresh = new_game(BASE_MLP)
+  for n in 0..12
+    g.reset(if n % 2 == 0 then BASE_MLP else BASE end)
+    fresh.reset(g.expansions)
+    while g.outcome() == Outcome.Open && g.ply < 60
+      vec_clear(turns)
+      g.list_turns(turns)
+      snapshot(g, before)
+      for i in 0..turns.len
+        g.apply(turns[i])
+        assert_ne(g.hash, if g.ply > 1 then g.hashes[g.ply - 2] else 0 end)
+        assert_eq(g.undo(), turns[i])
+        snapshot(g, after)
+        assert(str_eq(before, after))
+      end
+      g.apply(pick(g, turns, n % 3, seed, liked))
+      check_board(g)
+    end
+    # Replaying gives the same game, and taking everything back gives the empty one.
+    fresh.reset(g.expansions)
+    for i in 0..g.ply
+      fresh.apply(g.turns[i])
+    end
+    assert_eq(fresh.hash, g.hash)
+    while g.ply > 0
+      g.undo()
+    end
+    fresh.reset(g.expansions)
+    snapshot(g, before)
+    snapshot(fresh, after)
+    assert(str_eq(before, after))
+  end
+  assert_eq(g.undo(), NO_TURN)
+end

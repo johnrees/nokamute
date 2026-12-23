@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds wasm/pkg/, the package JavaScript imports.
-# Needs blood and wasm-ld (brew install lld); uses wasm-opt (brew install binaryen) if present.
+# Needs ultrac on PATH and ULTRA_LIB_PATH set; uses wasm-opt (from binaryen) if present.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -8,15 +8,13 @@ out=wasm/pkg
 rm -rf "$out"
 mkdir -p "$out"
 
-blood build wasm --target wasm32-unknown-unknown --emit cdylib -o "$out/nokamute_bg.wasm"
+# `ultra build` can't leave out the copy of the source that it embeds, so this is `ultrac`.
+ultrac build --target wasi --strip wasm/main.ultra -o "$out/nokamute_bg.wasm"
 
 if command -v wasm-opt >/dev/null 2>&1; then
-    # The features Blood's code uses: wasm-opt rejects the module unless they are named.
-    wasm-opt -O3 --enable-bulk-memory --enable-simd --enable-sign-ext \
-        --enable-nontrapping-float-to-int --enable-mutable-globals \
-        "$out/nokamute_bg.wasm" -o "$out/nokamute_bg.wasm"
+    wasm-opt -O3 "$out/nokamute_bg.wasm" -o "$out/nokamute_bg.wasm"
 else
-    echo "build.sh: wasm-opt not found, so the module is not optimized further" >&2
+    echo "build.sh: wasm-opt not found, so the search will be slower" >&2
 fi
 
 cp wasm/js/nokamute.js wasm/js/nokamute.d.ts wasm/js/nokamute_bg.wasm.d.ts wasm/js/package.json \

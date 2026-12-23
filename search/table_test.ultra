@@ -1,0 +1,86 @@
+use ../hive/game
+use ./table
+
+# One slot of the table, two threads that keep writing either of two entries to it, and one that reads. Entry
+# `e` has the key `e` and the data `3 * e`. Every step touches one word, in any order the threads happen to run.
+state Slot
+reg data 0..7 0
+reg check 0..7 0
+# The entry each writer is halfway through.
+reg first 0..2 0
+reg second 0..2 0
+# The key being looked up, the data word if that has been read, and the answer.
+reg key 0..2 0
+reg seen 0..7 0
+reg reading 0..1 0
+reg found 0..7 0
+
+inv a_reader_only_finds_what_was_stored expr found == 0 || found == key * 3
+
+tx FIRST_WRITES_DATA (e: 1..2)
+  guard first == 0
+  data = e * 3; first = e
+tx FIRST_WRITES_CHECK ()
+  guard first != 0
+  check = first ^ first * 3; first = 0
+tx SECOND_WRITES_DATA (e: 1..2)
+  guard second == 0
+  data = e * 3; second = e
+tx SECOND_WRITES_CHECK ()
+  guard second != 0
+  check = second ^ second * 3; second = 0
+tx READER_READS_DATA (e: 1..2)
+  guard reading == 0
+  seen = data; key = e; found = 0; reading = 1
+tx READER_READS_CHECK ()
+  guard reading == 1
+  found = if (seen ^ check) == key then seen else 0 end; reading = 0
+
+io _new_table (mib: i64) -> Table
+  t = alloc Table
+  t.resize(mib)
+  t.advance()
+  return t
+end
+
+test entries_read_back_as_stored
+  t = _new_table(1)
+  for i in 0..10000
+    key = mix(i)
+    value = i % 65535 - 32767
+    t.store(key, value, i % 100, i % 3, move(i % 1024, i * 7 % 1024))
+    data = t.probe(key)
+    assert_eq(value_of(data), value)
+    assert_eq(depth_of(data), i % 100)
+    assert_eq(bound_of(data), i % 3)
+    assert_eq(best_of(data), move(i % 1024, i * 7 % 1024))
+    assert_eq(t.probe(key ^ 1 << 40), 0)
+  end
+end
+
+test a_bucket_keeps_the_deepest_entry_of_this_search_and_the_latest
+  t = _new_table(0)
+  t.store(1, 10, 5, Bound.Exact, PASS)
+  t.store(2, 20, 3, Bound.Exact, PASS)
+  t.store(3, 30, 4, Bound.Exact, PASS)
+  assert_eq(value_of(t.probe(1)), 10)
+  assert_eq(t.probe(2), 0)
+  assert_eq(value_of(t.probe(3)), 30)
+  t.advance()
+  t.store(4, 40, 1, Bound.Exact, PASS)
+  assert_eq(t.probe(1), 0)
+  assert_eq(value_of(t.probe(4)), 40)
+end
+
+test an_emptied_table_forgets_even_when_the_generations_run_out
+  t = _new_table(0)
+  for i in 0..70000
+    t.store(7, i & 1023, 9, Bound.Exact, PASS)
+    assert_eq(value_of(t.probe(7)), i & 1023)
+    if i % 1000 == 0
+      t.resize(0)
+      assert_eq(t.probe(7), 0)
+    end
+    t.advance()
+  end
+end

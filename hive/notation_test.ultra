@@ -1,0 +1,124 @@
+use ./hex
+use ./game
+use ./turns
+use ./notation
+
+# A xorshift generator over `v[0]`.
+io draw (seed: vec, n: i64) -> i64
+  x = seed[0]
+  x ^= x << 13
+  x ^= ushr(x, 7)
+  x ^= x << 17
+  seed[0] = x
+  return ushr(x, 1) % n
+end
+
+test every_turn_and_game_reads_back_as_written
+  seed = vec_new(1)
+  vec_push(seed, 0x2545f4914f6cdd1d)
+  turns = vec_new(512)
+  list = vec_new(512)
+  text = bytes_new(1 << 14)
+  again = bytes_new(1 << 14)
+  g = new_game(BASE)
+  copy = new_game(BASE)
+  for n in 0..160
+    g.reset(n % 8)
+    plies = draw(seed, 90)
+    while g.outcome() == Outcome.Open && g.ply < plies
+      vec_clear(turns)
+      g.list_turns(turns)
+      for i in 0..turns.len
+        bytes_clear(text)
+        g.push_move(turns[i], text)
+        assert_eq(g.read_move(bytes_ptr(text), text.len), turns[i])
+      end
+      g.apply(turns[draw(seed, turns.len)])
+    end
+    hash = g.hash
+    bytes_clear(text)
+    g.push_game_string(text)
+    assert_eq(g.hash, hash)
+    bytes_clear(again)
+    assert(copy.read_game(bytes_ptr(text), text.len, list, again))
+    assert_eq(copy.hash, hash)
+    copy.push_game_string(again)
+    assert(str_eq(text, again))
+  end
+end
+
+# The state a game string leads to.
+io state_of (text: ptr) -> State
+  g = new_game(BASE)
+  list = vec_new(512)
+  out = bytes_new(256)
+  assert(g.read_game(text, str_len(text), list, out))
+  return g.game_state()
+end
+
+test a_position_seen_three_times_is_a_draw_however_long_the_cycle
+  # Two ants circling: a six-turn cycle.
+  cycle = "Base+ML;InProgress;Black[9];wB1;bB1 wB1-;wQ /wB1;bQ bB1\\;wA1 -wB1;bQ /bB1;wA1 -wQ;bB1 bQ;wA1 /wQ;bB1 wB1;wA1 -bB1;bB1 bQ/;wA1 -wQ;bB1 bQ;wA1 /wQ;bB1 wB1;wA1 -bB1"
+  assert_eq(state_of(cycle), State.InProgress)
+  drawn = "Base+ML;InProgress;Black[9];wB1;bB1 wB1-;wQ /wB1;bQ bB1\\;wA1 -wB1;bQ /bB1;wA1 -wQ;bB1 bQ;wA1 /wQ;bB1 wB1;wA1 -bB1;bB1 bQ/;wA1 -wQ;bB1 bQ;wA1 /wQ;bB1 wB1;wA1 -bB1;bB1 bQ/"
+  assert_eq(state_of(drawn), State.Draw)
+  # Positions that look alike but aren't repeats.
+  near = "Base;InProgress;black[11];wA1;bA1 wA1-;wQ /wA1;bQ bA1/;wS1 /wQ;bS1 bQ-;wS2 wQ\\;bS2 bS1\\;wS1 wS2-;bB1 /bS2;wA2 -wA1;bA2 bA1-;wB1 \\wA1;bB1 bA2;wB1 wA2;bB1 bQ;wB1 wQ;bB1 \\bB1;wB1 wB1-;bB1 bQ;wB1 wQ"
+  assert_eq(state_of(near), State.InProgress)
+  stacked = "Base+MLP;InProgress;Black[99];wP;bB1 \\wP;wG1 wP-;bA1 -bB1;wL /wP;bP /bA1;wQ wP\\;bQ -bA1;wQ \\wG1;bG1 /bP;wL \\bB1;bB2 bP\\;wQ bA1\\;bL -bQ;wL bB1/;wQ bL\\;wG1 /wP"
+  assert_eq(state_of(stacked), State.InProgress)
+end
+
+io moves (g: @ptr(Game), text: ptr, list: vec, out: bytes) -> b1
+  bytes_clear(out)
+  return g.play_move(text, str_len(text), list, out)
+end
+
+test play_refuses_what_the_rules_do_not_allow
+  list = vec_new(512)
+  out = bytes_new(256)
+  g = new_game(BASE)
+  assert(!moves(g, "wQ", list, out))
+  assert(str_eq(out, "invalidmove That is not a valid move"))
+  assert(!moves(g, "wA1 -", list, out))
+  assert(str_eq(out, "invalidmove wA1 -"))
+  assert(!moves(g, "pass", list, out))
+  assert(moves(g, "wS1", list, out))
+  assert(!moves(g, "bS2 -wS1", list, out))
+  assert(str_eq(out, "invalidmove bS2 -wS1"))
+  # Either case names a bug, and what follows its number or its mark's bug is ignored.
+  assert(moves(g, "bs1junk -wS1/", list, out))
+
+  # A game that has gone on for too long is a draw.
+  g.ply = MAX_PLY
+  assert_eq(g.outcome(), Outcome.Draw)
+  assert(!moves(g, "wQ wS1-", list, out))
+  g.ply = 2
+  assert(moves(g, "wQ wS1-", list, out))
+end
+
+test the_first_turn_names_whites_first_piece_of_its_kind
+  g = new_game(BASE)
+  assert_eq(g.read_move("wA1", 3), place(Bug.Ant, START))
+  assert_eq(g.read_move("wQ", 2), place(Bug.Queen, START))
+  assert_eq(g.read_move("wA2", 3), NO_TURN)
+  assert_eq(g.read_move("bA1", 3), NO_TURN)
+  assert_eq(g.read_move("bQ", 2), NO_TURN)
+end
+
+test a_game_type_is_read_up_to_a_second_plus
+  assert_eq(read_game_type("Base", 4), BASE)
+  assert_eq(read_game_type("Base+", 5), BASE)
+  assert_eq(read_game_type("Base+PLM", 8), BASE_MLP)
+  assert_eq(read_game_type("Base+M+x", 8), MOSQUITO)
+  assert_eq(read_game_type("Base+MX", 7), -1)
+  assert_eq(read_game_type("Bass", 4), -1)
+  assert_eq(read_game_type("BaseM", 5), -1)
+  assert_eq(read_game_type("Bas", 3), -1)
+  out = bytes_new(64)
+  for expansions in 0..8
+    bytes_clear(out)
+    push_game_type(out, expansions)
+    assert_eq(read_game_type(bytes_ptr(out), out.len), expansions)
+  end
+end

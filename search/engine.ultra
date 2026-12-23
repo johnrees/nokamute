@@ -1,0 +1,339 @@
+# The engine's settings and the one entry point everything else calls.
+
+use ../hive/game
+use ../hive/turns
+use ./eval
+use ./mcts
+use ./negamax
+use ./random
+use ./table
+
+enum Strategy { Iterative, Mtdf, Mcts, Random }
+
+struct Options
+  strategy: Strategy
+  table_mib: i64
+  # Zero uses every core.
+  threads: i64
+  # From 1 (careful) to 5 (goes for the queen).
+  aggression: i64
+  random_opening: i64
+  # Accepted, but does nothing: a search ends all of its threads before it returns.
+  background_pondering: i64
+  # For whoever prints the report. The engine itself is always silent.
+  verbose: i64
+  # Zero for none.
+  aspiration_window: i64
+  double_step: i64
+  null_move_pruning: i64
+  quiet_search: i64
+  # Shuffles the root turns. The same seed and position give the same search on one thread.
+  seed: i64
+end
+
+# One finished pass of a search.
+struct Step
+  depth: i64
+  # For the player to move. See `is_proven` for wins and losses.
+  value: i64
+  best: i64
+  # Visited by the thread that finished the pass, without its helpers.
+  nodes: i64
+  ns: i64
+end
+
+struct Engine
+  options: Options
+  # The passes of the last search that finished, shallowest first.
+  steps: Vec<Step>
+  # The turns both players are expected to take after the last search, best first.
+  line: vec
+  # Positions visited or games played out in the last search, unfinished passes included.
+  nodes: i64
+  ns: i64
+  # Whether the settings are new, so that nothing learned before them counts.
+  fresh: i64
+  # The value the last search found, where the next one starts guessing.
+  value: i64
+  table: Table
+  stop: Stop
+  searcher: Searcher
+  tree: Tree
+  random: Random
+  # What `steps` is filled from, one per depth.
+  spare_steps: Vec<Step>
+  # The position being searched and how many helpers have started, for the helpers.
+  game: @ptr(Game)
+  helpers: i64
+  threads: vec
+end
+
+io default_options () -> Options
+  o = alloc Options
+  o.strategy = Strategy.Iterative
+  o.table_mib = 100
+  o.aggression = 3
+  return o
+end
+
+io new_engine (options: Options) -> Engine
+  e = alloc Engine
+  e.options = options
+  e.steps = vec_new(MAX_DEPTH)
+  e.spare_steps = vec_new(MAX_DEPTH)
+  for i in 0..MAX_DEPTH
+    vec_push(e.spare_steps, alloc Step)
+  end
+  e.line = vec_new(MAX_DEPTH)
+  e.table = alloc Table
+  e.stop = alloc Stop
+  e.searcher = new_searcher(e.table, e.stop)
+  e.tree = new_tree(e.stop)
+  e.random = alloc Random
+  e.threads = vec_new(64)
+  e.reset_engine()
+  return e
+end
+
+# Takes over changes to `e.options` and forgets everything learned so far.
+io reset_engine (e: Engine)
+  vec_clear(e.steps)
+  vec_clear(e.line)
+  e.fresh = 1
+end
+
+# The best turn found, or `NO_TURN` when the game is over. A zero `depth` or a negative `ns` is no limit, but
+# one of them has to be given.
+#
+# A time limit needs a clock that moves while the search runs. Where it stands still, as in Cloudflare Workers,
+# give a depth as well.
+io best_turn (e: Engine, g: @ptr(Game), depth: i64, ns: i64) -> i64
+  start = clock_ns()
+  vec_clear(e.steps)
+  vec_clear(e.line)
+  e.nodes = 0
+  if g.outcome() != Outcome.Open
+    return NO_TURN
+  end
+  e.stop.fired = 0
+  e.stop.deadline = if ns < 0 then _NEVER else start + min(ns, _NEVER - start) end
+  e.random.seed(e.options.seed, g)
+  opening = if e.options.random_opening then e._opening_turn(g) else NO_TURN end
+  if opening != NO_TURN
+    vec_push(e.line, opening)
+  else
+    match e.options.strategy
+      Iterative | Mtdf => e._deepen(g, if depth == 0 then MAX_DEPTH else min(depth, MAX_DEPTH) end)
+      Mcts => e.nodes = e.tree.play_out(g, e.options.seed, _games(depth), e.line)
+      Random => vec_push(e.line, e._shuffled_turns(g)[0])
+    end
+  end
+  e.ns = clock_ns() - start
+  return e.line[0]
+end
+
+const _NEVER = 0x7fffffffffffffff
+
+# How many games stand in for a depth.
+io _games (depth: i64) -> i64
+  games = 6
+  for i in 0..if depth == 0 then 20 else min(depth, 20) end
+    games *= 5
+  end
+  return games
+end
+
+# The legal turns in an order that depends only on the seed and the position.
+io _shuffled_turns (e: Engine, g: @ptr(Game)) -> vec
+  roots = e.searcher.roots
+  vec_clear(roots)
+  g.list_turns(roots)
+  e.random.shuffle(roots)
+  return roots
+end
+
+# A random but sensible first or second turn: a bug that's good to have in the middle, then the queen.
+io _opening_turn (e: Engine, g: @ptr(Game)) -> i64
+  if g.ply >= 4
+    return NO_TURN
+  end
+  useful = if g.ply < 2 then _GOOD_IN_THE_MIDDLE else 1 << Bug.Queen end
+  turns = e._shuffled_turns(g)
+  for i in 0..turns.len
+    if kind(turns[i]) == Kind.Place && bit(useful, target(turns[i]))
+      return turns[i]
+    end
+  end
+  return NO_TURN
+end
+
+const _GOOD_IN_THE_MIDDLE = 1 << Bug.Beetle | 1 << Bug.Grasshopper | 1 << Bug.Ladybug | 1 << Bug.Pillbug
+
+# Iterative deepening: search one turn deep, then two, and so on, each pass guiding the next, until the limit or
+# a proven result. The best turn of the last pass that finished starts `e.line`. If not even the first one did,
+# that's just some legal turn.
+io _deepen (e: Engine, g: @ptr(Game), limit: i64)
+  o = e.options
+  s = e.searcher
+  if e.fresh
+    e.table.resize(o.table_mib)
+    mem_set(s.refutals, 0, sizeof(Refutals))
+    e.value = 0
+    e.fresh = 0
+  end
+  e.table.advance()
+  s.begin(g, o.aggression, o.null_move_pruning, o.quiet_search)
+  e.random.shuffle(s.roots)
+  vec_push(e.line, s.roots[0])
+  e._start_helpers(g)
+
+  stride = 1 + (o.double_step != 0)
+  # Start so that the last pass lands on the limit.
+  depth = if limit % stride == 0 then stride else 1 end
+  while depth <= limit
+    began = clock_ns()
+    before = s.nodes
+    best = if o.strategy == Strategy.Mtdf then e._close_in(depth) else e.search_around(depth) end
+    if s.stopped
+      break
+    end
+    step = e.spare_steps[e.steps.len]
+    step.depth = depth
+    step.value = e.value
+    step.best = best
+    step.nodes = s.nodes - before
+    step.ns = clock_ns() - began
+    vec_push(e.steps, step)
+    if is_proven(e.value) || e.stop.has_fired()
+      break
+    end
+    depth += stride
+  end
+  e.nodes = s.nodes + e._stop_helpers()
+  if e.steps.len > 0
+    e._trace_line(g, e.steps[e.steps.len - 1])
+  end
+end
+
+# Searches one depth in a single pass, or in two when a narrow window around the last value missed. Sets
+# `e.value` and returns the best turn.
+io search_around (e: Engine, depth: i64) -> i64
+  s = e.searcher
+  margin = e.options.aspiration_window
+  low = max(e.value - margin, -WIN)
+  high = min(e.value + margin, WIN)
+  value = low
+  # The first pass is what makes the guess any good.
+  if margin > 0 && depth > 1
+    value = s.search_root(depth, low, high)
+  end
+  if !s.stopped && (value <= low || value >= high)
+    value = s.search_root(depth, -WIN, WIN)
+  end
+  if !s.stopped
+    e.value = value
+  end
+  return s.roots[0]
+end
+
+# Searches one depth by MTD(f): passes that only ask "at least this much?", until the answers meet. Sets
+# `e.value` and returns the best turn.
+# https://en.wikipedia.org/wiki/MTD(f)
+io _close_in (e: Engine, depth: i64) -> i64
+  s = e.searcher
+  best = s.roots[0]
+  low = -WIN
+  high = WIN
+  while low < high && !s.stopped
+    beta = max(low + 1, e.value)
+    value = s.search_root(depth, beta - 1, beta)
+    if s.stopped
+      break
+    end
+    e.value = value
+    if value < beta
+      high = value
+    else
+      low = value
+      # Only a "yes" shows that one turn is good enough. After a "no" the order is a guess.
+      best = s.roots[0]
+    end
+  end
+  return best
+end
+
+# Follows the table's best turns from `g`, as deep as the last pass went.
+io _trace_line (e: Engine, g: @ptr(Game), last: Step)
+  board = e.searcher.board
+  board.copy_game(g)
+  legal = e.searcher.list
+  vec_clear(e.line)
+  next = last.best
+  while 1
+    vec_push(e.line, next)
+    board.apply(next)
+    if e.line.len == last.depth || board.outcome() != Outcome.Open
+      return 0
+    end
+    next = best_of(e.table.probe(board.position_key()))
+    vec_clear(legal)
+    board.list_turns(legal)
+    # Two positions can share a key.
+    if !_contains(legal, next)
+      return 0
+    end
+  end
+end
+
+io _contains (list: vec, x: i64) -> b1
+  for i in 0..list.len
+    if list[i] == x
+      return 1
+    end
+  end
+  return 0
+end
+
+# Helpers run the same search on their own copy of the game, trying the turns at the root in another order, and
+# leave what they find in the table. The answer is always the calling thread's.
+io _start_helpers (e: Engine, g: @ptr(Game))
+  e.game = g
+  e.helpers = 0
+  vec_clear(e.threads)
+  for i in 1..if e.options.threads == 0 then cpu_count() else e.options.threads end
+    thread = thread_spawn(_help, e)
+    # Without threads, as in WebAssembly, or with too many already, carry on with the ones there are.
+    if thread == 0
+      return 0
+    end
+    vec_push(e.threads, thread)
+  end
+end
+
+# Ends the helpers and returns how many nodes they visited.
+io _stop_helpers (e: Engine) -> i64
+  e.stop.fire()
+  nodes = 0
+  for i in 0..e.threads.len
+    nodes += thread_join(e.threads[i])
+  end
+  return nodes
+end
+
+io _help (arg: i64) -> i64
+  e: Engine = arg
+  id = 1 + atomic_fetch_add_i64(e, offsetof(Engine, helpers), 1)
+  # All of this goes when the thread ends.
+  s = new_searcher(e.table, e.stop)
+  o = e.options
+  s.begin(e.game, o.aggression, o.null_move_pruning, o.quiet_search)
+  random = alloc Random
+  random.seed(o.seed + id, e.game)
+  random.shuffle(s.roots)
+  depth = 1
+  while depth <= MAX_DEPTH && !s.stopped
+    s.search_root(depth, -WIN, WIN)
+    depth += 1
+  end
+  return s.nodes
+end

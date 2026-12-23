@@ -1,7 +1,0 @@
-/// Picks a turn: evaluation, transposition table, and the search strategies.
-Package {
-    name: "search"
-    src: "."
-    deps: [Dep { name: "hive" }]
-    test_deps: [Dep { name: "verify", source: .Blood }]
-}

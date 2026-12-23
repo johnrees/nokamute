@@ -3,6 +3,7 @@
 
 /**
  * Runs one Universal Hive Protocol command and returns the reply, without the closing `ok`.
+ * A command longer than 64 KiB of UTF-8 gets an `err` reply.
  * Throws if the engine fails; the next call starts a new session with no game.
  */
 export function uhp(command: string): string;

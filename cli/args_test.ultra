@@ -1,0 +1,112 @@
+use ./args
+
+# The words of `line`.
+io _words (line: ptr) -> Vec<bytes>
+  words: Vec<bytes> = vec_new(8)
+  w = bytes_new(32)
+  n = str_len(line)
+  for i in 0..(n + 1)
+    c = if i < n then ptr_read_u8(line, i) else ' ' end
+    if c != ' '
+      bytes_push_u8(w, c)
+    elif w.len > 0
+      vec_push(words, w)
+      w = bytes_new(32)
+    end
+  end
+  return words
+end
+
+io _parse (line: ptr) -> Invocation
+  return parse_args(_words(line))
+end
+
+# Whether `line` is refused with a message containing `part`.
+io _refused (line: ptr, part: ptr) -> b1
+  e = _parse(line).error
+  return e != 0 && mem_find(bytes_ptr(e), e.len, part, str_len(part)) >= 0
+end
+
+test no_arguments_serve_uhp_with_the_default_engine
+  run = _parse("")
+  assert run.error == 0 && run.command == Command.Uhp
+  o = run.options
+  assert o.strategy == Strategy.Iterative && o.table_mib == 100 && o.threads == 0 && o.verbose == 0
+end
+
+test flags_take_their_value_after_equals_or_as_the_next_word_anywhere
+  a = _parse("--strategy=mcts --table-mb 7 cli --num-threads=3")
+  b = _parse("cli --strategy mcts --table-mb=7 --num-threads 3")
+  assert a.command == Command.Interactive && b.command == Command.Interactive
+  assert a.options.strategy == Strategy.Mcts && a.options.table_mib == 7 && a.options.threads == 3
+  assert b.options.strategy == Strategy.Mcts && b.options.table_mib == 7 && b.options.threads == 3
+end
+
+test switches_and_the_remaining_engine_flags
+  o = _parse("-v --double-step --quiet-search --null-move-pruning --background-ponder --aspiration-window=40 --num-threads=all").options
+  assert o.verbose && o.double_step && o.quiet_search && o.null_move_pruning && o.background_pondering
+  assert o.aspiration_window == 40 && o.threads == 0
+  # MTD(f) is single threaded.
+  assert _parse("--num-threads=max --strategy=mtdf").options.threads == 1
+  assert _parse("--strategy=mtdf --num-threads=8").options.threads == 1
+end
+
+test play_takes_a_game_type_a_budget_and_two_players
+  run = _parse("play")
+  assert run.command == Command.Play && run.depth == 0 && run.ns == -1
+  assert str_eq(run.game_type, "Base+MLP") && str_eq(run.white, "human") && str_eq(run.black, "ai")
+  run = _parse("play --game-type=Base --timeout=2m nokamute ./engine")
+  assert run.ns == 120000000000 && str_eq(run.game_type, "Base")
+  assert str_eq(run.white, "nokamute") && str_eq(run.black, "./engine")
+  run = _parse("play --timeout 5s --depth 3")
+  assert run.depth == 3 && run.ns == -1
+end
+
+test perft_takes_a_game_and_a_depth
+  run = _parse("perft --parallel --depth=4 beetle_gate")
+  assert run.command == Command.Perft && run.parallel == 1 && run.depth == 4
+  assert str_eq(run.game, "beetle_gate")
+  run = _parse("perft")
+  assert str_eq(run.game, "Base") && run.parallel == 0 && run.depth == -1
+end
+
+test what_follows_the_engine_command_belongs_to_the_engine
+  run = _parse("--strategy=random uhp-debug ./bin --strategy=mcts -v uhp --games=2 --search Base")
+  assert run.error == 0 && run.command == Command.UhpDebug
+  assert run.options.strategy == Strategy.Random && run.verbose == 0
+  assert run.games == 2 && str_eq(run.search, "Base")
+  assert run.engine.len == 4 && str_eq(run.engine[0], "./bin") && str_eq(run.engine[1], "--strategy=mcts")
+  assert str_eq(run.engine[2], "-v") && str_eq(run.engine[3], "uhp")
+  for line in 0..3
+    text = if line == 0 then "uhp-debug --uhp-verbose e" elif line == 1 then "--verbose uhp-debug e" else "uhp-debug e --uhp-verbose" end
+    run = _parse(text)
+    assert run.verbose && run.engine.len == 1 && str_eq(run.engine[0], "e")
+  end
+end
+
+test help_for_the_flag_and_for_unknown_commands
+  assert _parse("help").command == Command.Help
+  assert _parse("--help").command == Command.Help
+  assert _parse("-h").command == Command.Help
+  assert _parse("frobnicate").command == Command.Help
+  assert _parse("perft --help").command == Command.Help
+end
+
+test bad_command_lines_are_refused
+  assert _refused("--bogus", "unexpected flag '--bogus'")
+  assert _refused("--strategy=alphabeta", "unrecognized strategy 'alphabeta'")
+  assert _refused("--num-threads=lots", "--num-threads needs a number up to 1024, not 'lots'")
+  assert _refused("--table-mb=99999999999999999999", "--table-mb needs a number")
+  assert _refused("--table-mb", "--table-mb needs a value")
+  assert _refused("--verbose=yes", "unexpected flag '--verbose=yes'")
+  assert _refused("play --depth 0", "--depth must be at least 1")
+  assert _refused("play --depth=256", "--depth needs a number")
+  assert _refused("play --timeout=5", "--timeout needs")
+  assert _refused("play --timeout=s", "--timeout needs")
+  assert _refused("play --timeout=-1s", "--timeout needs")
+  assert _refused("play --timeout=1h", "--timeout needs")
+  assert _refused("play --timeout=99999999999999999m", "--timeout needs")
+  assert _refused("play a b c", "unexpected argument 'c'")
+  assert _refused("uhp --parallel", "unexpected flag '--parallel'")
+  assert _refused("uhp-debug", "uhp-debug requires an engine command")
+end

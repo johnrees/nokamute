@@ -4,16 +4,52 @@
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
-const imports = { env: { nokamute_now_ms: () => performance.now() } };
 
 let compiled; // the WebAssembly.Module, kept to replace an instance that failed
 let wasm; // the exports of the live instance
-let session; // the engine's handle within that instance, a BigInt
+let seeded; // whether that instance has opened its session
 let loading; // the init() in flight
+let input; // what the module has yet to read
+let output; // what it has written
+
+/** The module's memory from `at`, which growing moves. */
+const bytes = (at, length) => new Uint8Array(wasm.memory.buffer, at, length);
+const view = () => new DataView(wasm.memory.buffer);
+
+// The module is built for WASI, but all it does is read, write and tell the time. Ultra's runtime
+// takes "not supported" for an answer to the rest.
+const wasi = {
+  fd_read(_fd, iovs, _count, size) {
+    const iov = view();
+    const chunk = input.subarray(0, iov.getUint32(iovs + 4, true));
+    bytes(iov.getUint32(iovs, true)).set(chunk);
+    input = input.subarray(chunk.length);
+    iov.setUint32(size, chunk.length, true);
+    return 0;
+  },
+  fd_write(fd, iovs, _count, size) {
+    const iov = view();
+    const chunk = bytes(iov.getUint32(iovs, true), iov.getUint32(iovs + 4, true));
+    if (fd === 1) output += decoder.decode(chunk);
+    iov.setUint32(size, chunk.length, true);
+    return 0;
+  },
+  clock_time_get(_id, _precision, time) {
+    view().setBigUint64(time, BigInt(Math.round(performance.now() * 1e6)), true);
+    return 0;
+  },
+  proc_exit(status) {
+    throw new Error(`exit status ${status}`);
+  },
+};
+const unsupported = () => 52; // ENOSYS
+const imports = {
+  wasi_snapshot_preview1: new Proxy(wasi, { get: (known, name) => known[name] ?? unsupported }),
+};
 
 function adopt(instance) {
   wasm = instance.exports;
-  wasm.__wasm_call_ctors?.();
+  seeded = false;
 }
 
 /** The live instance's exports, after replacing an instance that failed. */
@@ -80,30 +116,12 @@ export function initSync(module) {
   return live();
 }
 
-/** Lends `use` a buffer of `length` bytes in the module's memory. */
-function withBuffer(engine, length, use) {
-  // At least one byte: the engine refuses a null pointer, and that is what zero bytes may get.
-  const size = length || 1;
-  const pointer = engine.blood_alloc(size, 1) >>> 0;
-  if (!pointer) throw new Error(`no memory for ${length} bytes`);
-  const result = use(pointer);
-  engine.blood_free(pointer, size);
-  return result;
-}
-
-/** Turns whatever escaped the module into an Error that names Blood's record of the trap. */
-function failure(engine, error) {
-  const at = engine.__blood_last_trap_ptr() >>> 0;
-  const [kind, expression, name, length] = new Uint32Array(engine.memory.buffer, at, 4);
-  let reason = error.message;
-  if (kind || expression || name) {
-    // Without a length, `name` is a function's number rather than the address of its name.
-    const where = length
-      ? decoder.decode(new Uint8Array(engine.memory.buffer, name, length))
-      : `function #${name}`;
-    reason += ` (Blood trap kind ${kind}, expression ${expression}, in ${where})`;
-  }
-  return new Error(`nokamute engine failed: ${reason}`, { cause: error });
+/** One run of the module: it reads `line` and this returns what it writes. */
+function run(engine, line) {
+  input = line;
+  output = "";
+  engine._start();
+  return output;
 }
 
 /** Runs one UHP command and returns the reply, without the closing `ok`. */
@@ -112,19 +130,16 @@ export function uhp(command) {
   const line = encoder.encode(command);
   const engine = live();
   try {
-    // Asked for here because Cloudflare Workers forbid random values in global scope.
-    session ??= engine.nokamute_open(crypto.getRandomValues(new BigUint64Array(1))[0]);
-    const length = withBuffer(engine, line.length, (input) => {
-      new Uint8Array(engine.memory.buffer).set(line, input);
-      return engine.nokamute_command(session, input, line.length) >>> 0;
-    });
-    return withBuffer(engine, length, (output) => {
-      engine.nokamute_read(session, output, length);
-      return decoder.decode(new Uint8Array(engine.memory.buffer, output, length));
-    });
+    if (!seeded) {
+      // The first run takes the seed. Asked for here because Cloudflare Workers forbid random
+      // values in global scope.
+      run(engine, crypto.getRandomValues(new Uint8Array(8)));
+      seeded = true;
+    }
+    return run(engine, line).replace(/\n?ok\n$/, "");
   } catch (error) {
-    // A trap leaves the stack and the session half-updated, so the next call starts over.
-    wasm = session = undefined;
-    throw failure(engine, error);
+    // A trap leaves the session half-updated, so the next call starts over.
+    wasm = undefined;
+    throw new Error(`nokamute engine failed: ${error.message}`, { cause: error });
   }
 }

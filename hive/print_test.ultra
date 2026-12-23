@@ -1,0 +1,44 @@
+use ./hex
+use ./game
+use ./print
+
+# Asserts what the picture looks like, with `~` standing for the escape character.
+io shows (g: @ptr(Game), marks: vec, expected: ptr)
+  out = bytes_new(4096)
+  g.push_picture(marks, out)
+  assert_eq(out.len, str_len(expected))
+  for i in 0..out.len
+    c = ptr_read_u8(expected, i)
+    assert_eq(out[i], if c == '~' then 27 else c end)
+  end
+end
+
+test an_empty_board_shows_the_middle_with_both_hands_beside_it
+  g = new_game(BASE_MLP)
+  shows(g, vec_new(1), "．．．．\n ．．．  ~[7m🐝~[0m 3~[7m🦗~[0m 2~[7m🕷~[0m 3~[7m🐜~[0m 2~[7m🪲~[0m  ~[7m🦟~[0m  ~[7m🐞~[0m  ~[7m💊~[0m \n．．．． 🐝 3🦗 2🕷 3🐜 2🪲  🦟  🐞  💊 \n")
+end
+
+test a_placed_bug_leaves_its_owners_hand_and_marks_show_their_position
+  g = new_game(BASE_MLP)
+  g.apply(place(Bug.Beetle, START))
+  # The one beetle left loses its count.
+  shows(g, vec_new(1), "．．．．\n ．~[7m🪲~[0m．  ~[7m🐝~[0m 3~[7m🦗~[0m 2~[7m🕷~[0m 3~[7m🐜~[0m  ~[7m🪲~[0m  ~[7m🦟~[0m  ~[7m🐞~[0m  ~[7m💊~[0m \n．．．． 🐝 3🦗 2🕷 3🐜 2🪲  🦟  🐞  💊 \n")
+  # North-west, north-east, west, east, south-west and south-east of the start.
+  around = vec_new(6)
+  vec_push(around, neighbor(START, 0))
+  vec_push(around, neighbor(START, 1))
+  vec_push(around, neighbor(START, 5))
+  vec_push(around, neighbor(START, 2))
+  vec_push(around, neighbor(START, 4))
+  vec_push(around, neighbor(START, 3))
+  shows(g, around, "． 0 1．\n  2~[7m🪲~[0m 3  ~[7m🐝~[0m 3~[7m🦗~[0m 2~[7m🕷~[0m 3~[7m🐜~[0m  ~[7m🪲~[0m  ~[7m🦟~[0m  ~[7m🐞~[0m  ~[7m💊~[0m \n． 4 5． 🐝 3🦗 2🕷 3🐜 2🪲  🦟  🐞  💊 \n")
+  # A mark past nine takes the whole cell. Cell 0 is off the board, so these entries mark nothing.
+  vec_clear(around)
+  for _ in 0..11
+    vec_push(around, 0)
+  end
+  vec_push(around, START)
+  out = bytes_new(4096)
+  g.push_picture(around, out)
+  assert(mem_find(out, "11") >= 0)
+end

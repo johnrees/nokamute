@@ -1,0 +1,130 @@
+# `perft`: how many positions there are at each depth, and how fast they're counted.
+
+use ../hive/game
+use ../hive/turns
+use ../hive/perft
+use ./args
+use ./console
+
+# Where it stops when `--depth` isn't given. Nobody waits that long.
+const ENDLESS = 20
+
+# One `perft` shared out among threads: the pairs of turns from the root, and the next one to take.
+struct _Split
+  root: @ptr(Game)
+  pairs: vec
+  depth: i64
+  next: ptr
+end
+
+io _count (s: _Split) -> i64
+  g = new_game(BASE)
+  list = vec_new(4096)
+  total = 0
+  i = atomic_fetch_add_i64(s.next, 0, 2)
+  while i < s.pairs.len
+    copy_game(g, s.root)
+    g.apply(s.pairs[i])
+    g.apply(s.pairs[i + 1])
+    total += g.perft(s.depth - 2, list)
+    i = atomic_fetch_add_i64(s.next, 0, 2)
+  end
+  return total
+end
+
+# `perft` with the first two turns shared out among all the cores.
+io parallel_perft (g: @ptr(Game), depth: i64, list: vec) -> i64
+  if depth < 4 || g.outcome() != Outcome.Open
+    return g.perft(depth, list)
+  end
+  s = alloc _Split
+  s.root = g
+  s.depth = depth
+  s.pairs = vec_new(4096)
+  s.next = buf_alloc(8)
+  firsts = vec_new(256)
+  seconds = vec_new(256)
+  g.list_turns(firsts)
+  for i in 0..firsts.len
+    g.apply(firsts[i])
+    if g.outcome() == Outcome.Open
+      vec_clear(seconds)
+      g.list_turns(seconds)
+      for j in 0..seconds.len
+        vec_push(s.pairs, firsts[i])
+        vec_push(s.pairs, seconds[j])
+      end
+    end
+    g.undo()
+  end
+  threads = vec_new(64)
+  for i in 1..cpu_count()
+    tid = thread_spawn(_count, s)
+    if tid > 0
+      vec_push(threads, tid)
+    end
+  end
+  # This thread does its share too, and all of it where there are no threads.
+  total = _count(s)
+  for i in 0..threads.len
+    total += thread_join(threads[i])
+  end
+  return total
+end
+
+# One line of the table.
+io perft_row (out: bytes, depth: i64, count: i64, ns: i64)
+  cell = bytes_new(32)
+  bytes_push_i64(cell, depth)
+  put_padded(out, cell, 5)
+  put(out, " ")
+  bytes_clear(cell)
+  bytes_push_i64(cell, count)
+  put_padded(out, cell, 15)
+  put(out, " ")
+  bytes_clear(cell)
+  put_time(cell, ns)
+  put_padded(out, cell, 11)
+  put(out, " ")
+  bytes_clear(cell)
+  # Thousands of positions a second.
+  ns = max(ns, 1)
+  put_tenths(cell, (count * 10000000 + ns / 2) / ns)
+  put_padded(out, cell, 11)
+  put(out, "\n")
+end
+
+# The game string that `text` names.
+io standard_game (text: bytes) -> bytes
+  if str_eq(text, "beetle_gate")
+    return word("Base+MLP;InProgress;White[5];wB1;bB1 -wB1;wQ wB1-;bQ /bB1;wB2 wQ-;bQ /wB1;wB2 wQ;bB1 bQ")
+  end
+  return text
+end
+
+# Runs the command, and returns the exit status.
+io count_positions (run: Invocation) -> i64
+  name = standard_game(run.game)
+  out = bytes_new(8192)
+  bytes_push(out, name)
+  put(out, "\n")
+  emit(out)
+  g = new_game(BASE)
+  if !load_game(g, name)
+    complain("not a game string: '", name, "'")
+    return 2
+  end
+  if mem_find_u8(name, ';') >= 0
+    put_picture(out, g)
+  end
+  put(out, "depth           count        time        kn/s\n")
+  emit(out)
+  list = vec_new(4096)
+  for d in 0..(if run.depth < 0 then ENDLESS else run.depth end) + 1
+    start = clock_ns()
+    count = if run.parallel then parallel_perft(g, d, list) else g.perft(d, list) end
+    perft_row(out, d, count, clock_ns() - start)
+    emit(out)
+  end
+  return 0
+end

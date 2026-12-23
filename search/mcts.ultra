@@ -1,0 +1,274 @@
+# Monte Carlo tree search: play random games from a position and favor the turns that win them.
+
+use ../hive/game
+use ../hive/turns
+use ./eval
+use ./negamax
+use ./random
+
+# Random games that last this long count as draws.
+const _MAX_PLAYOUT = 200
+# Random games from a position before its turns get statistics of their own.
+const _PLAYOUTS_BEFORE_EXPANDING = 5
+
+# What's certain about a turn, whatever anyone does.
+enum Proof { Unknown, Wins, Loses }
+
+# The turns in the tree, each a number into these lists. The root comes first.
+struct Tree
+  board: @ptr(Game)
+  random: Random
+  stop: Stop
+  turns: vec
+  visits: vec
+  # Wins minus losses for whoever takes the turn.
+  scores: vec
+  proofs: vec
+  # Where the answers to the turn are in the tree, and how many. None until it's expanded.
+  firsts: vec
+  counts: vec
+  # The turns from the root to where the current game leaves the tree.
+  path: vec
+  list: vec
+end
+
+io new_tree (stop: Stop) -> Tree
+  t = alloc Tree
+  t.board = buf_alloc(sizeof(Game))
+  t.random = alloc Random
+  t.stop = stop
+  t.turns = vec_new(0)
+  t.visits = vec_new(0)
+  t.scores = vec_new(0)
+  t.proofs = vec_new(0)
+  t.firsts = vec_new(0)
+  t.counts = vec_new(0)
+  t.path = vec_new(0)
+  t.list = vec_new(0)
+  return t
+end
+
+# Plays up to `games` games from `g` and returns how many it finished. The expected turns go in `line`, the best
+# one first.
+io play_out (t: Tree, g: @ptr(Game), seed: i64, games: i64, line: vec) -> i64
+  t.board.copy_game(g)
+  t.random.seed(seed, g)
+  vec_clear(t.turns)
+  vec_clear(t.visits)
+  vec_clear(t.scores)
+  vec_clear(t.proofs)
+  vec_clear(t.firsts)
+  vec_clear(t.counts)
+  t._add(PASS)
+  t._expand(0)
+  played = 0
+  while played < games && t.proofs[0] == Proof.Unknown && !t.stop.has_fired()
+    t._play()
+    played += 1
+  end
+  vec_clear(line)
+  at = t._best_answer(0, 0)
+  vec_push(line, t.turns[at])
+  while t.counts[at] > 0
+    at = t._best_answer(at, 0)
+    if t.visits[at] == 0
+      break
+    end
+    vec_push(line, t.turns[at])
+  end
+  return played
+end
+
+io _add (t: Tree, turn: i64)
+  vec_push(t.turns, turn)
+  vec_push(t.visits, 0)
+  vec_push(t.scores, 0)
+  vec_push(t.proofs, Proof.Unknown)
+  vec_push(t.firsts, 0)
+  vec_push(t.counts, 0)
+end
+
+# Adds every legal answer to `at`, the turn that led to the board.
+io _expand (t: Tree, at: i64)
+  vec_clear(t.list)
+  t.board.list_turns(t.list)
+  t.firsts[at] = t.turns.len
+  t.counts[at] = t.list.len
+  for i in 0..t.list.len
+    t._add(t.list[i])
+  end
+end
+
+# The most promising answer to `at`, any of them if several are. Exploring adds a bonus for those that have
+# hardly been tried.
+io _best_answer (t: Tree, at: i64, exploring: b1) -> i64
+  bonus = if exploring then 2 * _log2(max(t.visits[at], 1)) else 0 end
+  best = 0
+  best_promise = -2 * _ONE
+  ties = 0
+  for i in t.firsts[at]..t.firsts[at] + t.counts[at]
+    promise = t._promise(i, bonus, exploring)
+    if promise > best_promise
+      best_promise = promise
+      ties = 0
+    end
+    if promise == best_promise
+      ties += 1
+      if t.random.below(ties) == 0
+        best = i
+      end
+    end
+  end
+  return best
+end
+
+# Fractions are whole numbers of `1 / _ONE`.
+const _FRACTION_BITS = 16
+const _ONE = 1 << _FRACTION_BITS
+
+# The base-2 logarithm of a positive number, exact at the powers of two and a straight line in between.
+io _log2 (n: i64) -> i64
+  whole = 0
+  while n >> whole > 1
+    whole += 1
+  end
+  return whole * _ONE + (n * _ONE >> whole) - _ONE
+end
+
+# The square root of a fraction.
+io _sqrt (x: i64) -> i64
+  n = x << _FRACTION_BITS
+  root = n
+  next = (n + 1) / 2
+  while next < root
+    root = next
+    next = (root + n / root) / 2
+  end
+  return root
+end
+
+# Upper confidence bound of a turn's win rate, or just the win rate when not exploring.
+io _promise (t: Tree, i: i64, bonus: i64, exploring: b1) -> i64
+  if t.proofs[i] == Proof.Loses
+    # Below anything else, but still there to pick if every turn loses.
+    return -_ONE
+  end
+  visits = t.visits[i]
+  if t.proofs[i] == Proof.Wins || visits == 0 && exploring
+    return 1 << 40
+  end
+  return if visits == 0 then 0 else (t.scores[i] + visits) * _ONE / (2 * visits) + _sqrt(bonus / visits) end
+end
+
+# Plays one game: down the tree, out at random, and back up with the result.
+io _play (t: Tree)
+  g = t.board
+  path = t.path
+  vec_clear(path)
+  at = 0
+  expanded = 0
+  # How the game went for whoever took the turn at `at`: for certain, or else 1, 0 or -1 this time.
+  proof = Proof.Unknown
+  score = 0
+  while 1
+    vec_push(path, at)
+    proof = t.proofs[at]
+    if proof != Proof.Unknown
+      break
+    end
+    t.visits[at] += 1
+    if t.counts[at] == 0
+      if g.outcome() != Outcome.Open
+        proof = _proof(final_value(g.outcome(), 1 - g.to_move()))
+        break
+      end
+      if expanded || t.visits[at] <= _PLAYOUTS_BEFORE_EXPANDING
+        score = t._random_game()
+        break
+      end
+      t._expand(at)
+      expanded = 1
+    end
+    at = t._best_answer(at, 1)
+    g.apply(t.turns[at])
+  end
+
+  for i in 0..path.len
+    at = vec_pop(path)
+    if proof == Proof.Unknown
+      t.scores[at] += score
+    end
+    t.proofs[at] = proof
+    if path.len == 0
+      return 0
+    end
+    # What this answer means for the turn it answers.
+    score = -score
+    if proof == Proof.Wins
+      proof = Proof.Loses
+    elif proof == Proof.Loses
+      proof = if t._all_lose(path[path.len - 1]) then Proof.Wins else Proof.Unknown end
+      score = 1
+    end
+    g.undo()
+  end
+end
+
+fn _proof (value: i64) -> 0..2
+  return if value > 0 then Proof.Wins elif value < 0 then Proof.Loses else Proof.Unknown end
+end
+
+# Whether every answer to `at` loses.
+io _all_lose (t: Tree, at: i64) -> b1
+  for i in t.firsts[at]..t.firsts[at] + t.counts[at]
+    if t.proofs[i] != Proof.Loses
+      return 0
+    end
+  end
+  return 1
+end
+
+# Plays random turns until the game ends, then takes them back. Returns 1 if whoever took the last turn before
+# them wins, -1 if they lose, and 0 for a draw.
+io _random_game (t: Tree) -> i64
+  g = t.board
+  start = g.ply
+  mover = 1 - g.to_move()
+  while g.ply < start + _MAX_PLAYOUT && g.outcome() == Outcome.Open
+    g.apply(t._random_turn())
+  end
+  value = final_value(g.outcome(), mover)
+  while g.ply > start
+    g.undo()
+  end
+  return (value > 0) - (value < 0)
+end
+
+# A winning turn if there is one, or else any.
+io _random_turn (t: Tree) -> i64
+  g = t.board
+  list = t.list
+  vec_clear(list)
+  g.list_turns(list)
+  start = t.random.below(list.len)
+  me = g.to_move()
+  if !g.has_queen(1 - me)
+    return list[start]
+  end
+  # Only filling the last gap can win, or a pillbug throwing the queen into one.
+  queen = g.queens[1 - me]
+  gaps = g.around[queen] ^ 63
+  one_gap = (gaps & gaps - 1) == 0
+  for i in 0..list.len
+    turn = list[(start + i) % list.len]
+    if one_gap || kind(turn) == Kind.Move && origin(turn) == queen
+      g.apply(turn)
+      wins = final_value(g.outcome(), me) > 0
+      g.undo()
+      if wins
+        return turn
+      end
+    end
+  end
+  return list[start]
+end

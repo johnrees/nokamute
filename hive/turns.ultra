@@ -1,0 +1,408 @@
+# Every legal turn in a position.
+
+use ./hex
+use ./game
+
+# Appends the legal turns to `out`. It's `PASS` when there is nothing else to do.
+#
+# This doesn't look at the outcome: a finished game still lists turns.
+io list_turns (g: @ptr(Game), out: vec)
+  if g.ply < 2
+    g._list_openings(out)
+    return 0
+  end
+  first = out.len
+  # Bugs may move once the queen is down.
+  if g.has_queen(g.to_move())
+    g.list_moves(out)
+  end
+  g._list_placements(out)
+  if out.len == first
+    vec_push(out, PASS)
+  end
+end
+
+# The first turn of each player. The tournament rule keeps the queen out of it, which avoids some draws.
+io _list_openings (g: @ptr(Game), out: vec)
+  for bug in Bug.Grasshopper..BUGS
+    if g.in_hand(g.to_move(), bug) != 0
+      if g.ply == 0
+        vec_push(out, place(bug, START))
+      else
+        for i in 0..6
+          vec_push(out, place(bug, neighbor(START, i)))
+        end
+      end
+    end
+  end
+end
+
+# Bugs enter next to a friend and away from every enemy.
+io _list_placements (g: @ptr(Game), out: vec)
+  me = g.to_move()
+  hand = 0
+  comptime for bug in 0..BUGS
+    hand |= (g.in_hand(me, bug) != 0) << bug
+  end
+  # The queen has to be down by each player's fourth turn.
+  if g.ply > 5 && !g.has_queen(me)
+    hand = 1 << Bug.Queen
+  end
+  closed = g.seen
+  closed.clear()
+  for i in 0..g.top_count[1 - me]
+    enemy = g.top(1 - me, i)
+    comptime for k in 0..6
+      closed.add(neighbor(enemy, k))
+    end
+  end
+  for i in 0..g.top_count[me]
+    friend = g.top(me, i)
+    for k in 0..6
+      at = neighbor(friend, k)
+      if closed.has(at) || g.tiles[at] != 0
+        continue
+      end
+      closed.add(at)
+      comptime for bug in 0..BUGS
+        if bit(hand, bug)
+          vec_push(out, place(bug, at))
+        end
+      end
+    end
+  end
+end
+
+# Gets `is_pinned` ready for this position.
+#
+# In a hive without holes, a bug holds the rest together exactly when its neighbors form more than one group.
+# Around a hole they may still be joined the long way round, so that takes a walk: Tarjan's articulation points.
+io find_pinned (g: @ptr(Game))
+  if g.holes != 0 && g.ply != 0
+    g.pinned.clear()
+    root = g.top(if g.top_count[Color.White] != 0 then Color.White else Color.Black end, 0)
+    g._walk(root, root, g.last_order)
+  end
+end
+
+# Whether lifting a lone bug off this cell would split the hive.
+io is_pinned (g: @ptr(Game), at: 0..1023) -> b1
+  starts = group_starts(g.around[at])
+  return (starts & starts - 1) != 0 && (g.holes == 0 || g.pinned.has(at))
+end
+
+# Returns the lowest number reachable from `at` without going back through `parent`. Cells numbered `start`
+# or lower haven't been visited in this walk.
+io _walk (g: @ptr(Game), at: 0..1023, parent: 0..1023, start: i64) -> i64
+  g.last_order += 1
+  mine = g.last_order
+  g.order[at] = mine
+  low = mine
+  children = 0
+  filled = g.around[at]
+  comptime for i in 0..6
+    n = neighbor(at, i)
+    if bit(filled, i) && n != parent
+      if g.order[n] > start
+        low = min(low, g.order[n])
+      else
+        below = g._walk(n, at, start)
+        low = min(low, below)
+        children += 1
+        if below >= mine && at != parent
+          g.pinned.add(at)
+        end
+      end
+    end
+  end
+  if at == parent && children > 1
+    g.pinned.add(at)
+  end
+  return low
+end
+
+# Which neighbors of a cell a bug can crawl to, given the ones that are filled.
+#
+# A crawl needs exactly one of the two cells beside it filled: none and the bug loses touch with the hive,
+# both and it can't squeeze through.
+fn crawls (around: 0..63) -> 0..63
+  return ((around << 1 | around >> 5) ^ (around >> 1 | around << 5)) & (around ^ 63) & 63
+end
+
+# Which neighbors of `at` a climber `from` cells up can step to where it starts or lands on top of the hive.
+#
+# Climbing has gates too: two stacks beside the step that are both taller than either end block it.
+# https://www.boardgamegeek.com/thread/332467
+io climbs (g: @ptr(Game), at: 0..1023, from: 0..7) -> 0..63
+  before = g.heights[neighbor(at, 5)]
+  here = g.heights[neighbor(at, 0)]
+  open = 0
+  comptime for i in 0..6
+    after = g.heights[neighbor(at, (i + 1) % 6)]
+    top = max(from, here)
+    # On the ground the crawling rules apply instead.
+    open |= (top != 0 & min(before, after) <= top) << i
+    before = here
+    here = after
+  end
+  return open
+end
+
+io _push_steps (from: 0..1023, open: 0..63, out: vec)
+  comptime for i in 0..6
+    if bit(open, i)
+      vec_push(out, move(from, neighbor(from, i)))
+    end
+  end
+end
+
+# Grasshoppers jump straight over a line of bugs to the first gap.
+io _push_jumps (g: @ptr(Game), from: 0..1023, out: vec)
+  for i in 0..6
+    to = neighbor(from, i)
+    if g.tiles[to] != 0
+      while g.tiles[to] != 0
+        to = neighbor(to, i)
+      end
+      vec_push(out, move(from, to))
+    end
+  end
+end
+
+# Spiders crawl exactly three cells without doubling back.
+io _push_spider (g: @ptr(Game), from: 0..1023, out: vec)
+  # It's in the player's hand while it looks for somewhere to go.
+  g.toggle(from)
+  defer g.toggle(from)
+  landed = g.seen
+  landed.clear()
+  landed.add(from)
+  first = crawls(g.around[from])
+  for i in 0..6
+    if !bit(first, i)
+      continue
+    end
+    a = neighbor(from, i)
+    second = crawls(g.around[a])
+    for j in 0..6
+      b = neighbor(a, j)
+      if !bit(second, j) || b == from
+        continue
+      end
+      third = crawls(g.around[b])
+      comptime for k in 0..6
+        to = neighbor(b, k)
+        if bit(third, k) && to != a && !landed.has(to)
+          landed.add(to)
+          vec_push(out, move(from, to))
+        end
+      end
+    end
+  end
+end
+
+# Ants crawl as far as they like.
+io _push_ant (g: @ptr(Game), from: 0..1023, out: vec)
+  g.toggle(from)
+  defer g.toggle(from)
+  landed = g.seen
+  landed.clear()
+  landed.add(from)
+  # The turns found so far double as the queue of cells to go on from.
+  next = out.len
+  at = from
+  while 1
+    open = crawls(g.around[at])
+    comptime for i in 0..6
+      to = neighbor(at, i)
+      if bit(open, i) && !landed.has(to)
+        landed.add(to)
+        vec_push(out, move(from, to))
+      end
+    end
+    if next == out.len
+      return 0
+    end
+    at = target(out[next])
+    next += 1
+  end
+end
+
+# Ladybugs take two steps on top of the hive, then one down.
+io _push_ladybug (g: @ptr(Game), from: 0..1023, out: vec)
+  landed = g.seen
+  landed.clear()
+  g.crossed.clear()
+  first = g.climbs(from, 0)
+  for i in 0..6
+    a = neighbor(from, i)
+    if !bit(first, i) || g.tiles[a] == 0
+      continue
+    end
+    second = g.climbs(a, g.heights[a])
+    for j in 0..6
+      b = neighbor(a, j)
+      if !bit(second, j) || g.tiles[b] == 0 || b == from || g.crossed.has(b)
+        continue
+      end
+      g.crossed.add(b)
+      third = g.climbs(b, g.heights[b])
+      for k in 0..6
+        to = neighbor(b, k)
+        if bit(third, k) && g.tiles[to] == 0 && !landed.has(to)
+          landed.add(to)
+          vec_push(out, move(from, to))
+        end
+      end
+    end
+  end
+end
+
+# A mosquito moves like whatever it touches. On top of the hive it's always a beetle.
+io _push_mosquito (g: @ptr(Game), from: 0..1023, out: vec)
+  first = out.len
+  near = 0
+  comptime for i in 0..6
+    n = g.tiles[neighbor(from, i)]
+    near |= (n != 0) << tile_bug(n)
+  end
+  if bit(near, Bug.Ant)
+    g._push_ant(from, out)
+  else
+    # An ant already reaches everywhere the other crawlers do.
+    if bit(near, Bug.Queen) || bit(near, Bug.Beetle) || bit(near, Bug.Pillbug)
+      _push_steps(from, crawls(g.around[from]), out)
+    end
+    if bit(near, Bug.Spider)
+      g._push_spider(from, out)
+    end
+  end
+  if bit(near, Bug.Grasshopper)
+    g._push_jumps(from, out)
+  end
+  if bit(near, Bug.Beetle)
+    _push_steps(from, g.climbs(from, 0), out)
+  end
+  if bit(near, Bug.Ladybug)
+    g._push_ladybug(from, out)
+  end
+  g.seen.clear()
+  g._keep_unseen(first, out)
+end
+
+# Drops the turns from `first` on that end on a cell in `g.seen`, which gains the cells of the others.
+io _keep_unseen (g: @ptr(Game), first: i64, out: vec)
+  kept = first
+  for i in first..out.len
+    to = target(out[i])
+    if !g.seen.has(to)
+      g.seen.add(to)
+      out[kept] = out[i]
+      kept += 1
+    end
+  end
+  vec_trunc(out, kept)
+end
+
+# Makes `g.seen` the cells that the turns from `first` on move `from` to.
+io _see_moves (g: @ptr(Game), from: 0..1023, first: i64, out: vec)
+  g.seen.clear()
+  for i in first..out.len
+    if origin(out[i]) == from
+      g.seen.add(target(out[i]))
+    end
+  end
+end
+
+# Whether the bug at `at` can throw its neighbors: a pillbug, or a mosquito on the ground beside one.
+io can_throw (g: @ptr(Game), at: 0..1023) -> b1
+  bug = tile_bug(g.tiles[at])
+  if bug != Bug.Mosquito || g.heights[at] > 1
+    return bug == Bug.Pillbug
+  end
+  for i in 0..6
+    # An empty cell would read as a queen.
+    if tile_bug(g.tiles[neighbor(at, i)]) == Bug.Pillbug
+      return 1
+    end
+  end
+  return 0
+end
+
+# A pillbug lifts a lone, free neighbor over itself into an empty cell on its other side. The turns from
+# `first` on are throws too, by another bug that may reach the same cells.
+io _push_throws (g: @ptr(Game), at: 0..1023, rested: i64, first: i64, out: vec)
+  open = g.climbs(at, g.heights[at])
+  for i in 0..6
+    from = neighbor(at, i)
+    if bit(open, i) && g.heights[from] == 1 && from != rested && !g.is_pinned(from)
+      g.thrown.add(from)
+      g._see_moves(from, first, out)
+      for k in 0..6
+        to = neighbor(at, k)
+        if bit(open, k) && g.tiles[to] == 0 && !g.seen.has(to)
+          vec_push(out, move(from, to))
+        end
+      end
+    end
+  end
+end
+
+# Appends every move of a bug already on the board, pillbug throws included.
+io list_moves (g: @ptr(Game), out: vec)
+  me = g.to_move()
+  first = out.len
+  g.find_pinned()
+  g.thrown.clear()
+  # A bug the opponent just moved rests for a turn.
+  rested = if kind(g.last_turn()) == Kind.Move then target(g.last_turn()) else -1 end
+  for i in 0..g.top_count[me]
+    at = g.top(me, i)
+    if at != rested && g.can_throw(at)
+      g._push_throws(at, rested, first, out)
+    end
+  end
+  for i in 0..g.top_count[me]
+    at = g.top(me, i)
+    if at != rested
+      g._push_moves(at, first, out)
+    end
+  end
+end
+
+# The moves of the bug on top of `from`. Throws that already move it are among the turns from `first` on.
+io _push_moves (g: @ptr(Game), from: 0..1023, first: i64, out: vec)
+  mark = out.len
+  if g.heights[from] > 1
+    _push_steps(from, g.climbs(from, g.heights[from] - 1), out)
+    return 0
+  end
+  if g.is_pinned(from)
+    return 0
+  end
+  match tile_bug(g.tiles[from]) Bug
+    Queen | Pillbug => _push_steps(from, crawls(g.around[from]), out)
+    Grasshopper => g._push_jumps(from, out)
+    Spider => g._push_spider(from, out)
+    Ant => g._push_ant(from, out)
+    Beetle =>
+      _push_steps(from, crawls(g.around[from]), out)
+      _push_steps(from, g.climbs(from, 0), out)
+    Mosquito => g._push_mosquito(from, out)
+    Ladybug => g._push_ladybug(from, out)
+  end
+  if g.thrown.has(from)
+    g._drop_thrown(from, first, mark, out)
+  end
+end
+
+# Drops the turns from `mark` on that repeat a throw of the same bug.
+io _drop_thrown (g: @ptr(Game), from: 0..1023, first: i64, mark: i64, out: vec)
+  g.seen.clear()
+  for i in first..mark
+    if origin(out[i]) == from
+      g.seen.add(target(out[i]))
+    end
+  end
+  g._keep_unseen(mark, out)
+end

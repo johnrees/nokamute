@@ -1,0 +1,51 @@
+# Board coordinates on a wrapping 32x32 grid.
+#
+# Rows wrap around, and each row wraps to the next one, like a spiral around a torus. The hive never
+# grows long enough to meet itself, so there is no edge to check for.
+
+const GRID = 1024
+# The middle of the grid, where the first bug goes.
+const START = 528
+# What to add to a cell to step in each direction, clockwise from the north-west.
+const STEPS = [991, 992, 1, 33, 32, 1023]
+
+# Whether bit `i` of a set of bits is on.
+fn bit (bits: i64, i: 0..63) -> b1
+  return (bits >> i) & 1
+end
+
+fn neighbor (h: 0..1023, i: 0..5) -> 0..1023
+  return (h + STEPS[i]) & 1023
+end
+
+# Whether two cells are next to each other: one, a row, or a row and one apart, either way round the grid.
+fn touches (a: 0..1023, b: 0..1023) -> b1
+  apart = (a - b) & 1023
+  gap = min(apart, GRID - apart)
+  return gap < 34 & bit(1 << 1 | 1 << 32 | 1 << 33, gap & 63)
+end
+
+# Which filled neighbors of a cell start a group, given the ones that are filled: those with a gap before them,
+# going clockwise. A closed ring has no start.
+fn group_starts (around: 0..63) -> 0..63
+  return around & ((around << 1 | around >> 5) ^ 63)
+end
+
+# A set of cells that empties in one step: a cell is in it if its mark is the current stamp.
+@repr(C)
+struct HexSet
+  stamp: i64
+  marks: [i64; 1024]
+end
+
+io clear (s: @ptr(HexSet))
+  s.stamp += 1
+end
+
+io has (s: @ptr(HexSet), h: i64) -> b1
+  return s.marks[h] == s.stamp
+end
+
+io add (s: @ptr(HexSet), h: i64)
+  s.marks[h] = s.stamp
+end
