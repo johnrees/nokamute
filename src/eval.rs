@@ -261,7 +261,7 @@ impl Evaluator for BasicEvaluator {
     // it will be useful. Thus, each player can get a bonus move to move a
     // piece that they have just placed (but not other pieces).
     fn generate_noisy_moves(&self, game: &GameState, moves: &mut Vec<Turn>) {
-        if game.turn_history.len() < 4 || game.get_remaining()[Bug::Queen as usize] == 0 {
+        if game.turn_history.len() < 4 || game.get_remaining()[Bug::Queen as usize] > 0 {
             // Wait until movements are at least possible.
             return;
         }
@@ -295,6 +295,20 @@ impl Evaluator for BasicEvaluator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_noisy_moves_wait_for_queen() {
+        let noisy = |game_string| {
+            let game = GameState::from_game_string(game_string).unwrap();
+            let mut moves = Vec::new();
+            BasicEvaluator::default().generate_noisy_moves(&game, &mut moves);
+            moves
+        };
+        // White just placed an ant, but can't move anything before placing the queen.
+        assert_eq!(0, noisy(r"Base;;;wS1;bS1 wS1-;wA1 -wS1;bQ bS1-").len());
+        // With the queen down, the ant that was just placed can move.
+        assert_ne!(0, noisy(r"Base;;;wS1;bS1 wS1-;wQ -wS1;bQ bS1-;wA1 -wQ;bA1 bQ-").len());
+    }
 
     #[test]
     fn test_minimax() {
