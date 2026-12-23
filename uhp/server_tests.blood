@@ -177,6 +177,18 @@ priv fn turns_named(g: hive.Game, moves: str) -> Option<Vec<u64>> {
     .Some(move codes)
 }
 
+test "a refused bestmove doesn't bring back an old line" {
+    provide { std.sys.Clock.Fixed, search.Alone } {
+        let s = server(.Wasm)
+        let _ = reply(mut s, "newgame Base")
+        let _ = reply(mut s, "bestmove depth 2")
+        assert !reply(mut s, "pv").starts_with("err")
+        let _ = reply(mut s, "play wS1")
+        assert reply(mut s, "bestmove depth 0").starts_with("err")
+        assert reply(mut s, "pv").starts_with("err")
+    }
+}
+
 test "a finished game takes no more turns" {
     provide { std.sys.Clock.Fixed, search.Alone } {
         for case in suite() {

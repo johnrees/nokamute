@@ -257,13 +257,13 @@ needs { std.sys.Clock } fails { Stopped } {
 priv fn Searcher.settle(mut s: Searcher, stop: Stop, mut g: hive.Game, depth: u8, window: Window) -> i64
 needs { std.sys.Clock } fails { Stopped } {
     if g.outcome() is .Some(o) { return final_value(o, g.to_move()) }
-    if depth == 0 { return s.eval.score(g) }
+    // Nobody has to take a noisy turn, so stopping here is always an option.
+    let best = s.eval.score(g)
+    if depth == 0 || best >= window.beta { return best }
+    let alpha = std.num.max(window.alpha, best)
     let first = s.turns.len()
     noisy_turns(g, mut s.turns)
     let end = s.turns.len()
-    if end == first { return s.eval.score(g) }
-    let best = -WIN
-    let alpha = window.alpha
     for i in first..end {
         s.tick(stop)?
         g.apply(s.turns[i])

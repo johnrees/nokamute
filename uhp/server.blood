@@ -166,34 +166,23 @@ priv fn Server.undo(mut s: Server, args: str, mut out: std.bytes.Bytes) fails { 
 priv fn Server.best_move(
     mut s: Server, args: str, mut out: std.bytes.Bytes,
 ) needs { search.Runner } fails { Refusal } {
-    // `pv` is allowed from here on, even if this command is refused.
-    s.pv_current = true
     let .Some(g) = s.game else { fail Refusal.GameNotStarted }
     if g.outcome() is .Some(_) { fail Refusal.EngineError("the game is already over") }
     let limit = parse_limit(args)?
     let turn = search.Runner.best_turn(mut s.engine, g, limit) ?? .Pass
+    s.pv_current = true
     g.push_move_string(turn, mut out)
     out.push_byte('\n')
 }
 
-priv fn Server.push_pv(mut s: Server, mut out: std.bytes.Bytes) fails { Refusal } {
+priv fn Server.push_pv(s: Server, mut out: std.bytes.Bytes) fails { Refusal } {
     let board = s.current()?.to_owned()
     if !s.pv_current { fail Refusal.EngineError("game changed since last engine move") }
-    let legal: Vec<hive.Turn> = []
-    let tried: u64 = 0
     for turn in s.engine.principal_variation() {
-        // After a refused `bestmove` the line can be from another position.
-        legal.clear()
-        board.turns(mut legal)
-        if !legal.contains(turn) { break }
         board.push_move_string(turn, mut out)
         out.push_byte('\n')
         board.apply(turn)
-        tried += 1
     }
-    // Taking the line back can reorder `validmoves`. The reference engine keeps that order, so we do.
-    for _ in 0..tried { let _ = board.undo() ?? .Pass }
-    s.game = .Some(move board)
 }
 
 /// The arguments of `bestmove`.

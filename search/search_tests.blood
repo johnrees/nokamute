@@ -148,6 +148,16 @@ test "a result below what the table promised is filed as an upper bound" {
     }
 }
 
+test "a quiet search doesn't take one bad noisy turn for a forced loss" {
+    // Black can win at once with an ant, but the only noisy turns are the last beetle's.
+    let g = hive.Game.from_game_string(r"Base;;;wS1;bS1 wS1-;wQ -wS1;bQ bS1-;wS2 wQ/;bG1 \bQ;wB1 -wQ;bS2 bQ/;wB2 /wQ;bA1 bQ\;wG1 wQ\;bG2 /bQ;wG2 /wB2;bB1 bS2/")?
+    provide { std.sys.Clock.Fixed, Alone } {
+        let e = Engine.new(Options { quiet_search: true, table_mib: 1 })
+        let _ = Runner.best_turn(mut e, g, .Depth(2))
+        for step in e.report().steps { assert !is_proven(step.value) }
+    }
+}
+
 test "the same seed and position give the same search" {
     provide { std.sys.Clock.Fixed, Alone } {
         let g = hive.Game.from_game_string("Base+MLP;;;wS1;bG1 wS1-;wQ -wS1;bQ bG1-")?
