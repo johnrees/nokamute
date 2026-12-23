@@ -1,0 +1,7 @@
+/// The Universal Hive Protocol: https://github.com/jonthysell/Mzinga/wiki/UniversalHiveProtocol
+Package {
+    name: "uhp"
+    src: "."
+    deps: [Dep { name: "hive" }, Dep { name: "search" }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

@@ -1,0 +1,73 @@
+namespace uhp
+
+/// An engine made of shell: greets, then runs `script`.
+priv fn fake(script: str) -> Vec<str> {
+    let greeting = "printf 'id fake 1\\nMosquito;Pillbug\\nok\\n'"
+    ["/bin/sh", "-c", "$greeting; $script"]
+}
+
+test "the greeting names the engine and its expansions" {
+    provide { std.sys.Host } {
+        let c = Client.open(fake("read line"))?
+        defer c.close()
+        assert c.name() == "fake 1"
+        assert c.supports("Base")
+        assert c.supports("Base+PM;InProgress;White[2]")
+        assert !c.supports("Base+ML")
+    }
+}
+
+priv fn failure(script: str) -> str needs { std.sys.Process } fails { ClientError } {
+    let c = Client.open(fake(script))?
+    defer c.close()
+    try {
+        c.undo(1)?
+        "accepted"
+    } catch {
+        ClientError.Refused(_) => "refused",
+        ClientError.Closed => "closed",
+        ClientError.Process(_) | ClientError.BadReply(_) => "other",
+    }
+}
+
+test "an error reply and a dead engine are told apart" {
+    provide { std.sys.Host } {
+        assert failure("read line; printf 'err no\\nok\\n'; read line")? == "refused"
+        assert failure("read line")? == "closed"
+        assert failure("read line; printf 'partial\\n'")? == "closed"
+    }
+}
+
+test "a program that can't be started is a typed failure" {
+    provide { std.sys.Host } {
+        let what = try {
+            let c = Client.open(["/nonexistent/engine"])?
+            c.close()
+            "started"
+        } catch {
+            ClientError.Process(_) => "process",
+            ClientError.Closed => "closed",
+            ClientError.Refused(_) | ClientError.BadReply(_) => "other",
+        }
+        assert what != "started" && what != "other"
+    }
+}
+
+priv fn position() -> hive.Game fails { hive.NotationError } {
+    hive.Game.from_game_string("Base;InProgress;White[3];wG1;bG1 wG1-;wQ -wG1;bQ bG1-")?
+}
+
+test "moves match by meaning, not spelling" {
+    let g = position()?
+    assert move_difference(g, ["wA1 \\wG1"], ["wA1 wQ/"]).is_empty()
+}
+
+test "missing, extra, duplicate and unreadable moves are reported" {
+    let g = position()?
+    let expected = ["wA1 \\wG1", "junk"]
+    let actual = ["wA1 -wQ", "wA1 -wQ", "?"]
+    let d = move_difference(g, expected, actual)
+    assert d.missing.len() == 1 && d.missing[0] == "wA1 \\wG1"
+    assert d.extra.len() == 2
+    assert d.invalid_expected.len() == 1 && d.invalid_actual.len() == 1
+}

@@ -1,0 +1,223 @@
+namespace search
+
+priv fn cell(x: i64, y: i64) -> hive.Hex {
+    hive.Hex.wrap((hive.START.index().to_i64() + y * hive.ROW.to_i64() + x).to_u64())
+}
+
+/// A position with bugs placed freely, white first.
+priv fn placed(bugs: [(i64, i64, hive.Bug)]) -> hive.Game {
+    let g = hive.Game.new(hive.BASE)
+    for (x, y, bug) in bugs { g.apply(.Place { at: cell(x, y), bug }) }
+    g
+}
+
+/// White's ant can close the last gap around the black queen.
+priv fn one_from_winning() -> hive.Game {
+    let g = placed([
+        (0, 0, .Queen), (1, 0, .Spider), (-1, 1, .Ant), (0, 1, .Ant), (1, 2, .Grasshopper), (1, 1, .Queen), (2, 2, .Beetle),
+    ])
+    g.apply(.Pass)
+    g
+}
+
+priv const WINNING_FROM: (i64, i64) = (-1, 1)
+priv const WINNING_TO: (i64, i64) = (2, 1)
+
+priv fn winning_turn() -> hive.Turn {
+    .Move { from: cell(WINNING_FROM.0, WINNING_FROM.1), to: cell(WINNING_TO.0, WINNING_TO.1) }
+}
+
+/// White's queen can step out of a corner.
+priv fn queen_in_a_corner() -> hive.Game {
+    let g = placed([(0, 0, .Queen), (1, 0, .Queen), (1, 1, .Spider), (0, 1, .Grasshopper), (-1, 0, .Beetle)])
+    g.apply(.Pass)
+    g
+}
+
+/// The value of `g` with no table, no pruning and no ordering.
+priv fn plain_value(e: Evaluator, mut g: hive.Game, depth: u8) -> i64 {
+    if g.outcome() is .Some(o) { return final_value(o, g.to_move()) }
+    if depth == 0 { return e.score(g) }
+    let turns: Vec<hive.Turn> = []
+    g.turns(mut turns)
+    let best = -WIN
+    for turn in turns {
+        g.apply(turn)
+        best = std.num.max(best, -plain_value(e, mut g, depth - 1))
+        let _ = g.undo() ?? .Pass
+    }
+    one_turn_later(best)
+}
+
+/// Wins and losses without how far off they are, which a table hit can put one turn out.
+priv fn rounded(value: i64) -> i64 { if !is_proven(value) { value } else if value > 0 { WIN } else { -WIN } }
+
+priv fn random_position(mut t: std.Tape, max_ply: u64) -> hive.Game {
+    // Without pillbugs, whose effect on the score depends on the order the pieces are listed in.
+    let g = hive.Game.new(hive.BASE)
+    let turns: Vec<hive.Turn> = []
+    for _ in 0..t.pick(max_ply + 1) {
+        turns.clear()
+        g.turns(mut turns)
+        g.apply(turns[t.pick(turns.len())])
+        if g.outcome() is .Some(_) {
+            let _ = g.undo() ?? .Pass
+            break
+        }
+    }
+    g
+}
+
+test "finds the winning move" {
+    provide { std.sys.Clock.Fixed, Alone } {
+        for strategy in [Strategy.Iterative, Strategy.Mtdf, Strategy.Mcts] {
+            for depth in 1u8..4 {
+                let e = Engine.new(Options { strategy, table_mib: 1 })
+                assert Runner.best_turn(mut e, one_from_winning(), .Depth(depth)) == .Some(winning_turn())
+            }
+        }
+    }
+}
+
+test "finds the queen's way out" {
+    provide { std.sys.Clock.Fixed, Alone } {
+        for depth in 1u8..3 {
+            let e = Engine.new(Options { table_mib: 1 })
+            let turn = Runner.best_turn(mut e, queen_in_a_corner(), .Depth(depth))
+            assert turn == .Some(.Move { from: cell(0, 0), to: cell(0, -1) })
+        }
+    }
+}
+
+test "bugs can be placed beside friends only" {
+    let g = hive.Game.from_game_string("Base;;;wA1;bA1 wA1-;wA2 /wA1")?
+    let at = [hive.START.step(d) for d in [hive.Dir.SE, hive.Dir.NE, hive.Dir.NW]]
+    assert [is_placeable(g, h, .White) for h in at] == [false, false, true]
+    assert [is_placeable(g, h, .Black) for h in at] == [false, false, false]
+}
+
+test "every way of searching finds the plain negamax value" {
+    provide { std.sys.Clock.Fixed, Alone } {
+        verify.property(seed: 7, trials: 24) { mut t =>
+            let g = random_position(mut t, 14)
+            let depth = t.pick(3).to_u8() + 1
+            let base = Options { table_mib: 0, seed: t.draw<u64>() }
+            let options = match t.pick(5) {
+                0 => base,
+                1 => Options { table_mib: 1, ..base },
+                2 => Options { table_mib: 1, aspiration_window: .Some(5), ..base },
+                3 => Options { table_mib: 1, strategy: .Mtdf, ..base },
+                _ => Options { table_mib: 1, double_step: true, ..base },
+            }
+            let e = Engine.new(options)
+            let _ = Runner.best_turn(mut e, g, .Depth(depth))
+            let steps = e.report().steps.view_of()
+            let board = g.clone()
+            rounded(steps[steps.len() - 1].value) == rounded(plain_value(Evaluator.new(3), mut board, depth))
+        }
+    }
+}
+
+test "a third visit is a draw even if the table knows the position" {
+    // Two ants circling, up to the third time round.
+    let g = hive.Game.from_game_string(r"Base+ML;Draw;White[10];wB1;bB1 wB1-;wQ /wB1;bQ bB1\;wA1 -wB1;bQ /bB1;wA1 -wQ;bB1 bQ;wA1 /wQ;bB1 wB1;wA1 -bB1;bB1 bQ/;wA1 -wQ;bB1 bQ;wA1 /wQ;bB1 wB1;wA1 -bB1;bB1 bQ/")?
+    let second_visit = g.clone()
+    for _ in 0..6 { let _ = second_visit.undo()? }
+    assert second_visit.position_key() == g.position_key()
+    provide { std.sys.Clock.Fixed } {
+        let t = Table.new(1)
+        let s = Searcher.new(Options {})
+        let _ = s.negamax(t, Stop.new(.None), mut second_visit, 2, FULL)?
+        assert s.negamax(t, Stop.new(.None), mut g, 1, FULL)? == 0
+    }
+}
+
+test "the same seed and position give the same search" {
+    provide { std.sys.Clock.Fixed, Alone } {
+        let g = hive.Game.from_game_string("Base+MLP;;;wS1;bG1 wS1-;wQ -wS1;bQ bG1-")?
+        let first = Engine.new(Options { table_mib: 1, seed: 3 })
+        let second = Engine.new(Options { table_mib: 1, seed: 3 })
+        assert Runner.best_turn(mut first, g, .Depth(3)) == Runner.best_turn(mut second, g, .Depth(3))
+        assert first.report().nodes == second.report().nodes
+        assert first.principal_variation() == second.principal_variation()
+    }
+}
+
+test "the expected line is legal and starts with the best turn" {
+    provide { std.sys.Clock.Fixed, Alone } {
+        let g = hive.Game.from_game_string("Base+MLP;;;wS1;bG1 wS1-;wQ -wS1;bQ bG1-")?
+        let e = Engine.new(Options { table_mib: 1 })
+        let best = Runner.best_turn(mut e, g, .Depth(3))
+        let line = e.principal_variation()
+        assert line.len() >= 3 && best == .Some(line[0])
+        for turn in line { g.play(turn)? }
+    }
+}
+
+test "a time limit stops the search" {
+    provide { std.sys.Clock.Test, Alone } {
+        std.sys.Clock.Test.set_step(std.time.millis(1))
+        for strategy in [Strategy.Iterative, Strategy.Mtdf, Strategy.Mcts] {
+            let e = Engine.new(Options { strategy, table_mib: 1 })
+            let before = std.sys.Clock.now()
+            assert Runner.best_turn(mut e, hive.Game.new(hive.BASE_MLP), .Time(std.time.millis(50))) is .Some(_)
+            // Every look at the clock takes a millisecond here, so this allows for a few after the deadline.
+            assert std.sys.Clock.now() - before < 60_000_000
+        }
+    }
+}
+
+test "with no time at all there's still a legal turn" {
+    provide { std.sys.Clock.Test, Alone } {
+        std.sys.Clock.Test.set_step(std.time.millis(1))
+        let g = one_from_winning()
+        for strategy in [Strategy.Iterative, Strategy.Mtdf, Strategy.Mcts, Strategy.Random] {
+            let e = Engine.new(Options { strategy, table_mib: 1 })
+            let .Some(turn) = Runner.best_turn(mut e, g, .Time(std.time.millis(0))) else { fail std.NotFound {} }
+            let board = g.clone()
+            board.play(turn)?
+        }
+    }
+}
+
+test "a finished game has no best turn" {
+    provide { std.sys.Clock.Fixed, Alone } {
+        let g = one_from_winning()
+        g.apply(winning_turn())
+        let e = Engine.new(Options { table_mib: 1 })
+        assert Runner.best_turn(mut e, g, .Depth(2)) is .None
+        assert e.principal_variation().len() == 0
+    }
+}
+
+test "random openings start with a useful bug, then the queen" {
+    provide { std.sys.Clock.Fixed, Alone } {
+        for seed in 0u64..20 {
+            let g = hive.Game.new(hive.BASE_MLP)
+            for ply in 0u64..4 {
+                let e = Engine.new(Options { random_opening: true, seed })
+                let .Some(turn) = Runner.best_turn(mut e, g, .Depth(1)) else { fail std.NotFound {} }
+                let .Place { bug, .. } = turn else { fail std.NotFound {} }
+                assert if ply < 2 { bug is .Beetle | .Grasshopper | .Ladybug | .Pillbug } else { bug == .Queen }
+                g.play(turn)?
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn search_without_allocating(mut s: Searcher, t: Table, mut g: hive.Game, mut roots: Vec<RootTurn>) -> i64
+needs { std.sys.Clock } fails { Stopped } {
+    s.search_root(t, Stop.new(.None), mut g, mut roots, 3, FULL)?
+}
+
+test "a warmed-up search doesn't allocate" {
+    provide { std.sys.Clock.Fixed } {
+        let g = one_from_winning()
+        let _ = g.undo()?
+        let s = Searcher.new(Options { quiet_search: true, null_move_pruning: true })
+        let roots = shuffled_roots(g, 0)
+        let warm = s.search_root(Table.new(1), Stop.new(.None), mut g, mut roots, 3, FULL)?
+        assert search_without_allocating(mut s, Table.new(1), mut g, mut roots)? == warm
+    }
+}

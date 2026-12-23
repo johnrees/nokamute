@@ -1,0 +1,7 @@
+/// The `nokamute` executable.
+Package {
+    name: "nokamute"
+    src: "."
+    entry: "nokamute.main"
+    deps: [Dep { name: "hive" }, Dep { name: "search" }, Dep { name: "uhp" }]
+}

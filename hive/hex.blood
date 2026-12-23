@@ -1,0 +1,65 @@
+/// Board coordinates on a wrapping 32x32 grid.
+///
+/// Rows wrap around, and each row wraps to the next one, like a spiral around a torus. The hive never
+/// grows long enough to meet itself, so there is no edge to check for.
+namespace hive
+
+pub const ROW: u64 = 32
+pub const GRID: u64 = 1024
+priv const GRID_MASK: u64 = 1023
+
+/// One cell. `at` is always below `GRID`; other packages can only get one from `Hex.wrap` or by stepping.
+@derive(Copy, Eq, Ord)
+pub struct Hex { priv at: u16 }
+
+/// The middle of the grid, where the first bug goes.
+pub const START: Hex = Hex { at: 528 }
+
+/// The six neighbors in clockwise order.
+@derive(Copy, Eq)
+pub enum Dir { NW, NE, E, SE, SW, W }
+
+pub const DIRS: [Dir; 6] = [.NW, .NE, .E, .SE, .SW, .W]
+
+/// What to add to a cell to step in each direction, modulo the grid.
+priv const STEPS: [u64; 6] = [991, 992, 1, 33, 32, 1023]
+
+pub fn Hex.wrap(n: u64) -> Hex { Hex { at: (n & GRID_MASK).to_u16() } }
+
+pub fn Hex.index(h: Hex) -> u64 { h.at.to_u64() }
+
+pub fn Dir.index(d: Dir) -> u64 {
+    match d { .NW => 0, .NE => 1, .E => 2, .SE => 3, .SW => 4, .W => 5 }
+}
+
+pub fn Hex.step(h: Hex, d: Dir) -> Hex { h.neighbor(d.index()) }
+
+/// The neighbor at clockwise position `i`, counting from the north-west.
+@inline
+pub fn Hex.neighbor(h: Hex, i: u64) -> Hex { Hex.wrap(h.index() + STEPS[i]) }
+
+pub fn Hex.neighbors(h: Hex) -> [Hex; 6] {
+    [h.neighbor(0), h.neighbor(1), h.neighbor(2), h.neighbor(3), h.neighbor(4), h.neighbor(5)]
+}
+
+pub fn Hex.touches(h: Hex, other: Hex) -> bool {
+    for i in 0..6 {
+        if h.neighbor(i) == other { return true }
+    }
+    false
+}
+
+/// A set of cells.
+pub struct HexSet { priv words: [u64; 16] }
+
+pub fn HexSet.new() -> HexSet { HexSet { words: [0; 16] } }
+
+@inline
+pub fn HexSet.contains(s: HexSet, h: Hex) -> bool {
+    (s.words[h.index() & 15] >> (h.index() >> 4)) & 1 != 0
+}
+
+@inline
+pub fn HexSet.insert(mut s: HexSet, h: Hex) {
+    s.words[h.index() & 15] |= 1u64 << (h.index() >> 4)
+}

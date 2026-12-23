@@ -1,0 +1,9 @@
+/// `blood bench hive`: how fast turns are generated and played.
+namespace hive
+
+pub fn bench_perft_5(mut b: std.perf.Bencher) -> u64 {
+    let g = Game.new(BASE_MLP)
+    let n: u64 = 0
+    while b.step() { n = g.perft(5) }
+    n
+}

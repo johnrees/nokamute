@@ -1,0 +1,260 @@
+/// Drives another UHP engine as a child process.
+namespace uhp
+
+pub enum ClientError {
+    /// The program couldn't be started, or its pipes failed.
+    Process(std.sys.IoError)
+    /// The engine stopped before it finished answering.
+    Closed
+    /// The engine answered `err` or `invalidmove`, with this text.
+    Refused(str)
+    /// A reply that doesn't make sense.
+    BadReply(str)
+}
+
+pub fn ClientError.message(e: ClientError) -> str {
+    match e {
+        .Process(io) => "can't run ${io.path}",
+        .Closed => "the engine stopped answering",
+        .Refused(reply) => reply.clone(),
+        .BadReply(reply) => "unexpected reply from the engine: $reply",
+    }
+}
+
+/// A running engine and our copy of its game. `close` kills and reaps it.
+pub linear struct Client {
+    priv child: std.sys.IoChild
+    /// Output read but not yet split into lines.
+    priv unread: std.bytes.Bytes
+    priv name: str
+    priv capabilities: str
+    priv game: hive.Game
+}
+
+/// Starts `argv` and reads the greeting.
+pub fn Client.open(argv: [str]) -> Client needs { std.sys.Process } fails { ClientError } {
+    let command = std.sys.command(if argv.is_empty() { "" } else { argv[0].clone() })
+    for i in 1..argv.len() { std.sys.arg(mut command, argv[i].clone()) }
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Inherit
+    // Keep it in our process group, so that interrupting us interrupts it too.
+    options.own_group = false
+    let child = std.sys.spawn_io(command, options) catch {
+        std.sys.IoError { kind, path } => fail ClientError.Process(std.sys.IoError { kind, path })
+    }
+    let c = Client {
+        child
+        unread: std.bytes.Bytes.new()
+        name: "somebot"
+        capabilities: ""
+        game: hive.Game.new(hive.BASE)
+    }
+    try {
+        c.greet()?
+    } catch {
+        e => {
+            c.close()
+            fail e
+        }
+    }
+    c
+}
+
+priv fn Client.greet(mut c: Client) fails { ClientError } {
+    let lines = c.reply()?
+    if lines.len() > 0 && lines[0].starts_with("id ") {
+        c.name = lines[0][3..lines[0].len()].clone()
+    }
+    if lines.len() > 1 { c.capabilities = lines[1].clone() }
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Process } {
+    let Client { child, .. } = move c
+    child.abort()
+}
+
+pub fn Client.name(c: Client) -> str { c.name.clone() }
+
+/// The position as far as the moves we've been able to follow.
+pub fn Client.game(c: Client) -> view hive.Game { c.game }
+
+/// Whether the engine claims every expansion that this game type or game string needs.
+pub fn Client.supports(c: Client, game_string: str) -> bool {
+    let game_type = game_string.split(";")[0].clone()
+    if !game_type.starts_with("Base+") { return true }
+    for i in 5..game_type.len() {
+        if !c.capabilities.contains(game_type[i..i + 1]) { return false }
+    }
+    true
+}
+
+priv fn Client.line(mut c: Client) -> str fails { ClientError } {
+    loop {
+        let bytes = c.unread.view_of()
+        for i in 0..bytes.len() {
+            if bytes[i] != '\n' { continue }
+            let line = std.sys.decode_utf8_lossy(bytes[0..i].to_vec())
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(bytes[i + 1..bytes.len()])
+            c.unread = move rest
+            return line.trim().clone()
+        }
+        let got = c.child.read_stdout_some(mut c.unread) catch {
+            std.sys.IoError { kind, path } => fail ClientError.Process(std.sys.IoError { kind, path })
+        }
+        if got == 0 { fail .Closed }
+    }
+}
+
+/// Everything up to the next `ok`.
+priv fn Client.reply(mut c: Client) -> Vec<str> fails { ClientError } {
+    let lines: Vec<str> = []
+    let refused = false
+    loop {
+        let line = c.line()?
+        if line == "ok" { break }
+        if line.starts_with("err") || line.starts_with("invalidmove") { refused = true }
+        lines.push(move line)
+    }
+    if refused { fail .Refused(std.text.join(lines, "\n")) }
+    lines
+}
+
+/// Sends one command and returns the lines of the reply.
+priv fn Client.send(mut c: Client, command: str) -> Vec<str> fails { ClientError } {
+    let line = "$command\n"
+    c.child.write_all(std.bytes.of_str(line).view_of()) catch {
+        std.sys.IoError { .. } => fail ClientError.Closed
+    }
+    c.reply()?
+}
+
+/// The last line of the reply, which is all of it for most commands.
+priv fn Client.ask(mut c: Client, command: str) -> str fails { ClientError } {
+    let lines = c.send(command)?
+    if lines.is_empty() { return "" }
+    lines[lines.len() - 1].clone()
+}
+
+/// Starts a game from a game type or game string. Returns the engine's game string.
+pub fn Client.new_game(mut c: Client, game_string: str) -> str fails { ClientError } {
+    let reply = c.ask("newgame $game_string")?
+    c.game = hive.Game.from_game_string(game_string) catch {
+        _ => fail ClientError.BadReply("it accepted the game '$game_string'")
+    }
+    reply
+}
+
+/// Plays a move string as written. Returns the engine's game string.
+pub fn Client.play_text(mut c: Client, text: str) -> str fails { ClientError } {
+    let reply = c.ask("play $text")?
+    // The engine may accept what we can't follow; the reply is what gets judged.
+    c.game.play_move(text) ?? ()
+    reply
+}
+
+/// Plays a legal turn. Returns the state field of the engine's game string.
+pub fn Client.play(mut c: Client, turn: hive.Turn) -> str fails { ClientError } {
+    let reply = c.ask("play ${c.game.move_string(turn)}")?
+    c.game.apply(turn)
+    let fields = reply.split(";")
+    if fields.len() < 2 { fail .BadReply(move reply) }
+    fields[1].clone()
+}
+
+pub fn Client.undo(mut c: Client, count: u64) fails { ClientError } {
+    let _ = c.ask("undo $count")?
+    for _ in 0..count {
+        let _ = c.game.undo() catch { hive.NothingToUndo { .. } => break }
+    }
+}
+
+/// The `validmoves` reply.
+pub fn Client.valid_moves_text(mut c: Client) -> str fails { ClientError } { c.ask("validmoves")? }
+
+priv fn Client.parse(c: Client, text: str) -> hive.Turn fails { ClientError } {
+    try {
+        c.game.parse_move(text)?
+    } catch {
+        _ => fail ClientError.BadReply(text.clone())
+    }
+}
+
+pub fn Client.valid_moves(mut c: Client) -> Vec<hive.Turn> fails { ClientError } {
+    let turns: Vec<hive.Turn> = []
+    for text in c.valid_moves_text()?.split(";") { turns.push(c.parse(text)?) }
+    turns
+}
+
+/// Asks for the engine's choice. It isn't checked against the rules.
+pub fn Client.best_turn(mut c: Client, limit: search.Limit) -> hive.Turn fails { ClientError } {
+    let command = match limit {
+        .Depth(depth) => "bestmove depth $depth",
+        .Time(time) => "bestmove time ${clock_time(time)}",
+        .DepthOrTime { depth, time } => "bestmove depthorseconds $depth ${time.ns / 1000000000}",
+    }
+    let text = c.ask(command)?
+    c.parse(text)?
+}
+
+/// `hh:mm:ss`.
+priv fn clock_time(time: std.time.Duration) -> str {
+    let seconds = std.num.max(time.ns / 1000000000, 0).to_u64()
+    let out = ""
+    for part in [seconds / 3600, seconds / 60 % 60, seconds % 60] {
+        if !out.is_empty() { out.push(":") }
+        std.text.push_u64_pad_start(mut out, part, 2, std.text.Char(48))
+    }
+    out
+}
+
+/// How two lists of move strings differ once the strings are read as turns.
+pub struct MoveDifference {
+    pub missing: Vec<str>
+    pub extra: Vec<str>
+    pub invalid_expected: Vec<str>
+    pub invalid_actual: Vec<str>
+}
+
+pub fn MoveDifference.is_empty(d: MoveDifference) -> bool {
+    d.missing.is_empty() && d.extra.is_empty() && d.invalid_expected.is_empty() && d.invalid_actual.is_empty()
+}
+
+/// The turn a listed move means, or `.None` if it can't be one.
+priv fn listed_turn(g: hive.Game, listed: str) -> Option<hive.Turn> {
+    let text: str = listed.trim().clone()
+    let .Ok(turn) = try g.parse_move(text) else { return .None }
+    // A pillbug can throw either color, but the bug named has to be the one on top.
+    if turn is .Move { .. } && text.split(" ")[0] != g.move_string(turn).split(" ")[0] { return .None }
+    .Some(turn)
+}
+
+/// Different reference pieces can describe the same move, so this compares turns.
+pub fn move_difference(g: hive.Game, expected: [str], actual: [str]) -> MoveDifference {
+    let d = MoveDifference { missing: [], extra: [], invalid_expected: [], invalid_actual: [] }
+    let unmatched: Vec<hive.Turn> = []
+    let names: Vec<str> = []
+    for text in actual {
+        if listed_turn(g, text) is .Some(turn) {
+            unmatched.push(turn)
+            names.push(text.clone())
+        } else {
+            d.invalid_actual.push(text.clone())
+        }
+    }
+    for text in expected {
+        let .Some(turn) = listed_turn(g, text) else {
+            d.invalid_expected.push(text.clone())
+            continue
+        }
+        let at = for i in 0..unmatched.len() { if unmatched[i] == turn { break Option.Some(i) } } else { Option.None }
+        if at is .Some(i) {
+            let _ = unmatched.swap_remove(i) ?? .Pass
+            let _ = names.swap_remove(i) ?? ""
+        } else {
+            d.missing.push(text.clone())
+        }
+    }
+    d.extra = move names
+    d
+}

@@ -1,0 +1,175 @@
+/// What has to hold for every `Game`, worked out from the board alone.
+namespace hive
+
+/// Puts a bug on the board without going through `Game`, so tests can set up any position.
+pub fn stack(mut g: Game, at: Hex, bug: Bug, number: u8, color: Color) {
+    drop_on(mut g, at, bug, number, color)
+    refresh(mut g)
+}
+
+/// Works out the fields that follow from the board.
+priv fn refresh(mut g: Game) {
+    g.tops = tops_of(g)
+    g.hash = hash_of(g)
+}
+
+priv fn drop_on(mut g: Game, at: Hex, bug: Bug, number: u8, color: Color) {
+    let below = g.tiles[at.index()]
+    let height: u8 = 1
+    for i in 0..g.buried_len { if g.buried[i].at == at { height += 1 } }
+    if below.is_occupied() {
+        g.buried[g.buried_len] = Buried { tile: below, at, height }
+        g.buried_len += 1
+        height += 1
+    }
+    g.tiles[at.index()] = new_tile(bug, number, color, height)
+    if bug == .Queen { g.queens[color.index()] = .Some(at) }
+}
+
+/// Every bug on `at`, from the bottom up.
+priv fn stack_of(g: Game, at: Hex) -> Vec<Tile> {
+    let out: Vec<Tile> = []
+    for i in 0..g.buried_len { if g.buried[i].at == at { out.push(g.buried[i].tile) } }
+    if g.tiles[at.index()].is_occupied() { out.push(g.tiles[at.index()]) }
+    out
+}
+
+priv fn tops_of(g: Game) -> [Cells; 2] {
+    let none = Cells { cells: [START; 14], len: 0 }
+    let out = [none, none]
+    for i in 0..GRID {
+        let t = g.tiles[i]
+        if !t.is_occupied() { continue }
+        let c = t.color().index()
+        out[c].cells[out[c].len] = Hex.wrap(i)
+        out[c].len += 1
+    }
+    out
+}
+
+priv fn hash_of(g: Game) -> u64 {
+    let hash = expansions_key(g.expansions) ^ if g.history.len() % 2 == 0 { 0 } else { TURN_KEY }
+    for i in 0..GRID {
+        if !g.tiles[i].is_occupied() { continue }
+        let height: u8 = 0
+        for t in stack_of(g, Hex.wrap(i)) {
+            height += 1
+            hash ^= zobrist(Hex.wrap(i), t.bug(), t.color(), height)
+        }
+    }
+    hash
+}
+
+pub fn sorted_cells(c: Cells) -> Vec<Hex> {
+    let out = [c.cells[i] for i in 0..c.len]
+    out.sort()
+    out
+}
+
+priv fn sorted_buried(g: Game) -> Vec<u64> {
+    let out = [(g.buried[i].at.index() << 16) | (g.buried[i].height.to_u64() << 8) | g.buried[i].tile.bits.to_u64() for i in 0..g.buried_len]
+    out.sort()
+    out
+}
+
+/// Whether two games are the same in every field. `tops` and `buried` hold sets, so their order is free.
+pub fn is_same(a: Game, b: Game) -> bool {
+    a.tiles == b.tiles && sorted_buried(a) == sorted_buried(b) && a.hands == b.hands && a.queens == b.queens
+        && sorted_cells(a.tops[0]) == sorted_cells(b.tops[0]) && sorted_cells(a.tops[1]) == sorted_cells(b.tops[1])
+        && a.expansions == b.expansions && a.hash == b.hash && a.hashes == b.hashes && a.history == b.history
+}
+
+/// How many cells can be reached from one bug without crossing `gap`, against how many there are.
+pub fn is_connected_without(g: Game, gap: Option<Hex>) -> bool {
+    let cells = [Hex.wrap(i) for i in 0..GRID if g.tiles[i].is_occupied() && gap != .Some(Hex.wrap(i))]
+    if cells.len() == 0 { return true }
+    let reached: Vec<Hex> = [cells[0]]
+    let i: u64 = 0
+    while i < reached.len() {
+        for n in reached[i].neighbors() { if cells.contains(n) && !reached.contains(n) { reached.push(n) } }
+        i += 1
+    }
+    reached.len() == cells.len()
+}
+
+/// The first law this game breaks. `start` is what each player had in hand before the first turn.
+pub fn broken_law(g: Game, start: [[u8; 8]; 2]) -> Option<str> {
+    if g.buried_len > 6 { return .Some("at most six bugs are covered") }
+    let placed: [[u8; 8]; 2] = [[0; 8]; 2]
+    let numbers: Vec<u8> = []
+    let queens: [Option<Hex>; 2] = [.None, .None]
+    let covered: u64 = 0
+    for i in 0..GRID {
+        let at = Hex.wrap(i)
+        if !g.is_occupied(at) { continue }
+        let bugs = stack_of(g, at)
+        if bugs.len().to_u8() != g.height(at) { return .Some("height counts the stack") }
+        covered += bugs.len() - 1
+        for k in 0..bugs.len() {
+            let t = bugs[k]
+            if !t.is_occupied() { return .Some("no gaps in a stack") }
+            if t.capped_height().to_u64() != std.num.min(k + 1, 3) { return .Some("tiles know their height") }
+            if k > 0 && !(t.bug() is .Beetle | .Mosquito) { return .Some("only beetles and mosquitoes climb") }
+            let c = t.color().index()
+            let b = t.bug().index()
+            placed[c][b] += 1
+            let first = FULL_HAND[b] - start[c][b] + 1
+            if t.number() < first || t.number() > FULL_HAND[b] { return .Some("numbers fit the hand") }
+            let name = (t.bits >> 2)
+            if numbers.contains(name) { return .Some("every bug is on the board once") }
+            numbers.push(name)
+            if t.bug() == .Queen { queens[c] = .Some(at) }
+        }
+    }
+    if covered != g.buried_len { return .Some("every covered bug has one on top") }
+    for i in 0..g.buried_len {
+        // One cell's entries run from the bottom up without gaps.
+        let below: u8 = 0
+        for k in 0..i { if g.buried[k].at == g.buried[i].at { below += 1 } }
+        if g.buried[i].height != below + 1 { return .Some("covered heights run from one") }
+    }
+    for c in 0..2 {
+        for b in 0..8 {
+            if placed[c][b] + g.hands[c][b] != start[c][b] { return .Some("hand and board make the full set") }
+        }
+    }
+    if queens != g.queens { return .Some("queens match the board") }
+    let tops = tops_of(g)
+    for c in 0..2 {
+        if sorted_cells(tops[c]) != sorted_cells(g.tops[c]) { return .Some("tops match the board") }
+    }
+    if g.hash != hash_of(g) { return .Some("hash matches the board") }
+    if g.hashes.len() != g.history.len() { return .Some("a hash for every turn") }
+    if g.hashes.len() > 0 && g.hashes[g.hashes.len() - 1] != g.hash { return .Some("the last hash is this one") }
+    if !is_connected_without(g, .None) { return .Some("one hive") }
+    .None
+}
+
+/// What each player started with: what's in hand and on the table.
+pub fn Table.start(t: Table) -> [[u8; 8]; 2] {
+    let out = t.hands
+    for p in t.pieces { out[p.color.index()][p.bug.index()] += 1 }
+    out
+}
+
+/// The game a reference table describes. The turns before the last one are filled in with passes.
+pub fn build(t: Table) -> Game {
+    let g = Game.new(BASE_MLP)
+    g.hands = t.hands
+    let left = t.start()
+    for level in 1..8 {
+        for p in t.pieces {
+            if p.level != level { continue }
+            let c = p.color.index()
+            let b = p.bug.index()
+            drop_on(mut g, p.at.hex(), p.bug, FULL_HAND[b] - left[c][b] + 1, p.color)
+            left[c][b] -= 1
+        }
+    }
+    for i in 0..t.ply {
+        g.history.push(if t.rested is .Some(at) && i + 1 == t.ply { .Move { from: at.hex(), to: at.hex() } } else { .Pass })
+    }
+    refresh(mut g)
+    g.hashes = [g.hash for _ in 0..t.ply]
+    g
+}

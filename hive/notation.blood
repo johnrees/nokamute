@@ -1,0 +1,248 @@
+/// UHP notation for game types, moves and games:
+/// https://github.com/jonthysell/Mzinga/wiki/UniversalHiveProtocol
+namespace hive
+
+/// Why a UHP string can't be used, with the text the sender wrote.
+pub enum NotationError {
+    GameType(str)
+    GameString(str)
+    Move(str)
+    /// Well formed, but the rules don't allow it here.
+    IllegalMove
+}
+
+/// The second field of a game string.
+@derive(Copy, Eq)
+pub enum State { NotStarted, InProgress, Draw, WhiteWins, BlackWins }
+
+pub fn State.name(s: State) -> str {
+    match s {
+        .NotStarted => "NotStarted",
+        .InProgress => "InProgress",
+        .Draw => "Draw",
+        .WhiteWins => "WhiteWins",
+        .BlackWins => "BlackWins",
+    }
+}
+
+pub fn Game.state(g: Game) -> State {
+    if g.ply() == 0 { return .NotStarted }
+    match g.outcome() {
+        .None => .InProgress,
+        .Some(.Draw) => .Draw,
+        .Some(.Win(.White)) => .WhiteWins,
+        .Some(.Win(.Black)) => .BlackWins,
+    }
+}
+
+pub fn Color.name(c: Color) -> str { match c { .White => "White", .Black => "Black" } }
+
+priv fn Color.letter(c: Color) -> u8 { match c { .White => 'w', .Black => 'b' } }
+
+priv fn Bug.letter(b: Bug) -> u8 {
+    match b {
+        .Queen => 'Q', .Grasshopper => 'G', .Spider => 'S', .Ant => 'A',
+        .Beetle => 'B', .Mosquito => 'M', .Ladybug => 'L', .Pillbug => 'P',
+    }
+}
+
+/// Either case is accepted.
+priv fn Bug.from_letter(c: u8) -> Option<Bug> {
+    for b in BUGS {
+        if c == b.letter() || c == b.letter() + 32 { return .Some(b) }
+    }
+    .None
+}
+
+/// Reads a game type such as `Base+MLP`. Anything after a second `+` is ignored.
+pub fn Expansions.from_game_type(s: str) -> Expansions fails { NotationError } {
+    let e = BASE
+    if s == "Base" { return e }
+    if !s.starts_with("Base+") { fail NotationError.GameType(s.clone()) }
+    for i in 5..s.len() {
+        match s.byte(i) {
+            'M' => e.mosquito = true,
+            'L' => e.ladybug = true,
+            'P' => e.pillbug = true,
+            '+' => break,
+            _ => fail NotationError.GameType(s.clone()),
+        }
+    }
+    e
+}
+
+pub fn Expansions.push_game_type(e: Expansions, mut out: std.bytes.Bytes) {
+    out.push_str("Base")
+    if e.mosquito || e.ladybug || e.pillbug { out.push_byte('+') }
+    if e.mosquito { out.push_byte('M') }
+    if e.ladybug { out.push_byte('L') }
+    if e.pillbug { out.push_byte('P') }
+}
+
+/// A bug as written, such as `wB2`, `-bQ` or `wA1/`.
+@derive(Copy)
+priv struct PieceName {
+    priv color: Color
+    priv bug: Bug
+    priv number: u8
+    /// The side of this bug that a mark before or after its name points at.
+    priv side: Option<Dir>
+}
+
+/// Bugs a player has several of are numbered, and whatever follows the digit is ignored.
+priv fn parse_piece(s: str) -> Option<PieceName> {
+    let from: u64 = 0
+    let to = s.len()
+    if to == 0 { return .None }
+    let side: Option<Dir> = match s.byte(0) { '\\' => .Some(.NW), '-' => .Some(.W), '/' => .Some(.SW), _ => .None }
+    if side.is_some() {
+        from = 1
+    } else {
+        side = match s.byte(to - 1) { '/' => .Some(.NE), '-' => .Some(.E), '\\' => .Some(.SE), _ => .None }
+        if side.is_some() { to -= 1 }
+    }
+    if to - from < 2 { return .None }
+    let color: Color = match s.byte(from) { 'w' => .White, 'b' => .Black, _ => return .None }
+    let .Some(bug) = Bug.from_letter(s.byte(from + 1)) else { return .None }
+    let number: u8 = 1
+    if FULL_HAND[bug.index()] > 1 {
+        if to - from < 3 { return .None }
+        let digit = s.byte(from + 2)
+        if digit < '0' || digit > '9' { return .None }
+        number = digit - '0'
+    } else if to - from > 2 {
+        return .None
+    }
+    .Some(PieceName { color, bug, number, side })
+}
+
+/// Reads a move string. The turn is what the text says, which the rules may not allow: check it
+/// before applying it, or use `Game.play_move`.
+pub fn Game.parse_move(g: Game, s: str) -> Turn fails { NotationError } {
+    let .Some(turn) = g.read_move(s) else { fail NotationError.Move(s.clone()) }
+    turn
+}
+
+priv fn Game.read_move(g: Game, s: str) -> Option<Turn> {
+    if s == "pass" { return .Some(.Pass) }
+    let space = s.find(" ") ?? s.len()
+    let .Some(mover) = parse_piece(s[0..space]) else { return .None }
+    if mover.side.is_some() { return .None }
+    // The first bug has nothing to be placed beside.
+    if g.ply() == 0 {
+        return if space == s.len() { .Some(.Place { at: START, bug: mover.bug }) } else { .None }
+    }
+    if space == s.len() { return .None }
+    let rest: view str = s[space + 1..s.len()]
+    if rest.contains(" ") { return .None }
+    let .Some(near) = parse_piece(rest) else { return .None }
+    let .Some(beside) = g.find(near.color, near.bug, near.number) else { return .None }
+    let to = match near.side { .Some(d) => beside.step(d), .None => beside }
+    if g.find(mover.color, mover.bug, mover.number) is .Some(from) { return .Some(.Move { from, to }) }
+    // Not on the board, so it has to be the next one out of the hand.
+    if mover.color != g.to_move() || mover.number != g.next_number(mover.bug) { return .None }
+    .Some(.Place { at: to, bug: mover.bug })
+}
+
+/// Parses a move string and takes the turn if the rules allow it.
+pub fn Game.play_move(mut g: Game, s: str) fails { NotationError } {
+    let turn = g.parse_move(s)?
+    g.play(turn) catch { IllegalTurn { .. } => fail NotationError.IllegalMove }
+}
+
+priv fn push_piece_name(color: Color, bug: Bug, number: u8, mut out: std.bytes.Bytes) {
+    out.push_byte(color.letter())
+    out.push_byte(bug.letter())
+    if FULL_HAND[bug.index()] > 1 { out.push_u64(number.to_u64()) }
+}
+
+priv fn Game.push_top_name(g: Game, at: Hex, mut out: std.bytes.Bytes) {
+    let t = g.tile(at)
+    push_piece_name(t.color(), t.bug(), t.number(), mut out)
+}
+
+/// Names the destination `at` by the bug there or beside it. The first turn has none.
+priv fn Game.push_destination(g: Game, at: Hex, mut out: std.bytes.Bytes) {
+    if g.ply() == 0 { return }
+    out.push_byte(' ')
+    if g.is_occupied(at) {
+        g.push_top_name(at, mut out)
+        return
+    }
+    for d in DIRS {
+        let n = at.step(d)
+        if !g.is_occupied(n) { continue }
+        // The mark says where `at` is as seen from `n`, the reverse of the way we looked.
+        match d { .E => out.push_byte('-'), .NE => out.push_byte('/'), .SE => out.push_byte('\\'), .NW | .W | .SW => {} }
+        g.push_top_name(n, mut out)
+        match d { .W => out.push_byte('-'), .SW => out.push_byte('/'), .NW => out.push_byte('\\'), .NE | .E | .SE => {} }
+        return
+    }
+    out.push_str("??")
+}
+
+/// Appends the move string for `turn`, taken from this position.
+pub fn Game.push_move_string(g: Game, turn: Turn, mut out: std.bytes.Bytes) {
+    match turn {
+        .Place { at, bug } => {
+            push_piece_name(g.to_move(), bug, g.next_number(bug), mut out)
+            g.push_destination(at, mut out)
+        },
+        .Move { from, to } => {
+            if !g.is_occupied(from) {
+                out.push_str("??")
+                return
+            }
+            g.push_top_name(from, mut out)
+            g.push_destination(to, mut out)
+        },
+        .Pass => out.push_str("pass"),
+    }
+}
+
+pub fn Game.move_string(g: Game, turn: Turn) -> str {
+    let out = std.bytes.Bytes.new()
+    g.push_move_string(turn, mut out)
+    out.to_str() ?? ""
+}
+
+/// Appends the legal turns as move strings joined by `;`.
+pub fn Game.push_valid_moves(g: Game, mut out: std.bytes.Bytes) {
+    if g.outcome() is .Some(_) { return }
+    let turns: Vec<Turn> = []
+    g.turns(mut turns)
+    for i in 0..turns.len() {
+        if i > 0 { out.push_byte(';') }
+        g.push_move_string(turns[i], mut out)
+    }
+}
+
+/// Appends the game string: type, state, whose turn it is such as `White[3]`, then every move.
+pub fn Game.push_game_string(g: Game, mut out: std.bytes.Bytes) {
+    g.expansions().push_game_type(mut out)
+    out.push_byte(';')
+    out.push_str(g.state().name())
+    out.push_byte(';')
+    out.push_str(g.to_move().name())
+    out.push_byte('[')
+    out.push_u64(g.ply() / 2 + 1)
+    out.push_byte(']')
+    // A move is named from the board it was made on, so replay.
+    let board = Game.new(g.expansions())
+    for turn in g.history() {
+        out.push_byte(';')
+        board.push_move_string(turn, mut out)
+        board.apply(turn)
+    }
+}
+
+/// Reads a game string or a bare game type. The state and turn fields are not checked against the
+/// moves.
+pub fn Game.from_game_string(s: str) -> Game fails { NotationError } {
+    let fields = s.split(";")
+    let g = Game.new(Expansions.from_game_type(fields[0])?)
+    if fields.len() == 1 { return g }
+    if fields.len() == 2 { fail NotationError.GameString(s.clone()) }
+    for i in 3..fields.len() { g.play_move(fields[i])? }
+    g
+}
