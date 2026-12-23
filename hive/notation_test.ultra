@@ -89,8 +89,9 @@ test play_refuses_what_the_rules_do_not_allow
   # Either case names a bug, and what follows its number or its mark's bug is ignored.
   assert(moves(g, "bs1junk -wS1/", list, out))
 
-  # A game that's full takes no more turns.
+  # A game that has gone on for too long is a draw.
   g.ply = MAX_PLY
+  assert_eq(g.outcome(), Outcome.Draw)
   assert(!moves(g, "wQ wS1-", list, out))
   g.ply = 2
   assert(moves(g, "wQ wS1-", list, out))

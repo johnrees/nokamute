@@ -337,10 +337,10 @@ io push_game_string (g: @ptr(Game), out: bytes)
   end
 end
 
-# Takes a turn if the rules allow it, and says whether it did. Nothing is allowed once the game is over or
-# `MAX_PLY` turns long. `list` is working memory.
+# Takes a turn if the rules allow it, and says whether it did. Nothing is allowed once the game is over. `list` is
+# working memory.
 io play (g: @ptr(Game), turn: i64, list: vec) -> b1
-  if g.ply >= MAX_PLY || g.outcome() != Outcome.Open
+  if g.outcome() != Outcome.Open
     return 0
   end
   first = list.len

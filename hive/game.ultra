@@ -20,10 +20,8 @@ const PILLBUG = 4
 const BASE = 0
 const BASE_MLP = 7
 
-# The longest game `play` allows, and the room above it for a search to look ahead.
+# A game that lasts this long is a draw.
 const MAX_PLY = 4096
-const HEADROOM = 512
-const HISTORY = MAX_PLY + HEADROOM
 
 # A turn is a number: its kind in bits 0-1, then the cell it starts from or places on, then the cell it ends
 # on or the bug it places. Zero is no turn at all.
@@ -92,9 +90,9 @@ struct Game
   expansions: i64
   hash: i64
   ply: i64
-  turns: [u32; HISTORY]
+  turns: [u32; MAX_PLY]
   # The hash after each turn, for spotting repeated positions.
-  hashes: [i64; HISTORY]
+  hashes: [i64; MAX_PLY]
 
   # Working memory for `turns.ultra`, here so that listing turns never allocates.
   pinned: HexSet
@@ -339,7 +337,10 @@ io outcome (g: @ptr(Game)) -> Outcome
   end
   white = g.surrounded(Color.White)
   black = g.surrounded(Color.Black)
-  return if white && black then Outcome.Draw elif white then Outcome.BlackWins elif black then Outcome.WhiteWins else Outcome.Open end
+  if white != black
+    return if white then Outcome.BlackWins else Outcome.WhiteWins end
+  end
+  return if white || g.ply == MAX_PLY then Outcome.Draw else Outcome.Open end
 end
 
 # Identifies what can happen next, for caching. A bug that just moved can't be moved again by a pillbug, so
