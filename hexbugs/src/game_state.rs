@@ -311,7 +311,8 @@ impl GameState {
             occupied_hexes: [Vec::new(), Vec::new()],
             turn_num: 0,
             zobrist_table,
-            zobrist_hash: 0,
+            // The same board is a different position when other bugs can still be placed.
+            zobrist_hash: zobrist_table[game_type_bits as usize],
             zobrist_history: Vec::new(),
             turn_history: Vec::new(),
             game_type_bits,
@@ -1248,6 +1249,16 @@ mod tests {
         game.generate_throws(&immovable, start, &mut turns, &mut starts, &mut ends);
         assert_eq!(2, turns.len());
         game.assert_movements(&turns, (0, 0), &[(0, 1), (1, 2)]);
+    }
+
+    #[test]
+    fn test_zobrist_hash_depends_on_game_type() {
+        let mut core = GameState::new_core_set();
+        let mut expansions = GameState::new_expansions();
+        assert_ne!(core.zobrist_hash(), expansions.zobrist_hash());
+        core.apply(Turn::Place(START_HEX, Bug::Spider));
+        expansions.apply(Turn::Place(START_HEX, Bug::Spider));
+        assert_ne!(core.zobrist_hash(), expansions.zobrist_hash());
     }
 
     #[test]
