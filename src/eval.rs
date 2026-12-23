@@ -104,6 +104,7 @@ impl Evaluator for BasicEvaluator {
 
         let mut score = 0;
         let mut pillbug_defense = [false; 2];
+        let mut pillbug_attack = [false; 2];
         let mut queen_score = [0; 2];
 
         let remaining = game.get_remaining();
@@ -205,7 +206,7 @@ impl Evaluator for BasicEvaluator {
                         .min()
                         .unwrap_or(6);
                     if best_unescape < 3 {
-                        queen_score[node.color().other()] = -self.queen_liberty_factor;
+                        pillbug_attack[node.color().other()] = true;
                     }
                 }
             }
@@ -247,6 +248,10 @@ impl Evaluator for BasicEvaluator {
         pillbug_defense_score += self.pillbug_defense_bonus / 2
             * (pillbug_defense[game.to_move() as usize] as Evaluation
                 - pillbug_defense[game.to_move().other()] as Evaluation);
+
+        for (score, attacked) in queen_score.iter_mut().zip(pillbug_attack) {
+            *score -= self.queen_liberty_factor * attacked as Evaluation;
+        }
 
         let queen_score =
             queen_score[game.to_move() as usize] - queen_score[game.to_move().other()];
@@ -295,6 +300,19 @@ impl Evaluator for BasicEvaluator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_score_ignores_piece_order() {
+        // White's pillbug and mosquito can both throw the black queen somewhere cramped.
+        let game = GameState::from_game_string(
+            r"Base+MP;;;wP;bA1 -wP;wM wP-;bQ /bA1;wQ wM/;bQ /wP;wA1 wM-;bQ wP\;wA1 bQ-;bA1 \wP",
+        )
+        .unwrap();
+        let mut reordered = game.clone();
+        reordered.occupied_hexes.iter_mut().for_each(|hexes| hexes.reverse());
+        let eval = BasicEvaluator::default();
+        assert_eq!(eval.evaluate(&game), eval.evaluate(&reordered));
+    }
 
     #[test]
     fn test_minimax() {
