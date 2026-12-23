@@ -302,9 +302,9 @@ mod tests {
         // game::tests::test_winner_sixmove_cycle: Rules::get_winner() is Some(Draw) here.
         command(
             &mut server,
-            r"newgame Base+ML;White[10];wB1;bB1 wB1-;wQ /wB1;bQ bB1\;wA1 -wB1;bQ /bB1;wA1 -wQ;bB1 bQ;wA1 /wQ;bB1 wB1;wA1 -bB1;bB1 bQ/;wA1 -wQ;bB1 bQ;wA1 /wQ;bB1 wB1;wA1 -bB1;bB1 bQ/",
+            r"newgame Base+ML;Draw;White[10];wB1;bB1 wB1-;wQ /wB1;bQ bB1\;wA1 -wB1;bQ /bB1;wA1 -wQ;bB1 bQ;wA1 /wQ;bB1 wB1;wA1 -bB1;bB1 bQ/;wA1 -wQ;bB1 bQ;wA1 /wQ;bB1 wB1;wA1 -bB1;bB1 bQ/",
         );
 
-        assert!(command(&mut server, "bestmove depth 1").contains("err"));
+        assert!(command(&mut server, "bestmove depth 1").contains("already over"));
     }
 }
